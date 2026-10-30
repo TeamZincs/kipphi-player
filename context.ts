@@ -2174,6 +2174,9 @@ export class AnyGPUContext2D {
     private effectRanges: EffectRange[] = [];
     /** 后处理用的离屏纹理：[0] 是整帧的累积目标，其余是特效链的中间结果 */
     private scratchTargets: unknown[] | null = null;
+    /** 上面那批目标分配时的尺寸，画布改了宽高就必须重分配 */
+    private scratchWidth = 0;
+    private scratchHeight = 0;
     /** 本帧跑过的特效着色器趟数 */
     private effectPasses = 0;
 
@@ -2622,12 +2625,19 @@ export class AnyGPUContext2D {
         // [0] 整帧累积目标，[1] 区间内容，[2..] 特效链中间结果
         const longest = ranges.reduce((max, range) => Math.max(max, range.chain.length), 0);
         const needed = 1 + Math.max(1, longest);
-        if (!this.scratchTargets || this.scratchTargets.length < needed) {
+        // 尺寸也要比：画布换了宽高比之后，旧尺寸的离屏纹理会把整帧拉伸
+        // （NDC 是归一化的，画进旧画框再贴回新画布就是非等比拉伸）
+        if (!this.scratchTargets
+            || this.scratchTargets.length < needed
+            || this.scratchWidth !== width
+            || this.scratchHeight !== height) {
             this.releaseScratchTargets();
             this.scratchTargets = [];
             for (let i = 0; i < needed; i++) {
                 this.scratchTargets.push(this.backend.createRenderTarget(width, height));
             }
+            this.scratchWidth = width;
+            this.scratchHeight = height;
         }
 
         const frame = this.scratchTargets[0]!;
