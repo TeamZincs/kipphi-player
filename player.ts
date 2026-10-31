@@ -620,7 +620,7 @@ export const StatsOverlay = {
     Time: 1,
     /** 左上第一行：帧率，以及平均 / 最大帧时间 */
     Timing: 2,
-    /** 左上第二行：纹理数 / 绘制调用 / 着色器趟数 / 后端名 */
+    /** 右上：纹理数 / 绘制调用 / 着色器趟数 / 后端名 */
     Details: 4,
     /** 全开（默认） */
     All: 7,
@@ -814,6 +814,8 @@ export class Player extends EventTarget {
     lastUncountedNNN: NNNOrTail | null = null;
     lastUncountedTailNNN: NNNOrTail | null = null;
     lastCountedBeats: number = 0;
+    /** 上一次算 combo 时的拍数：比它小 = 时间倒回去了，游标要整体重置 */
+    lastComboBeats: number = Number.NaN;
     // #default
     lastRenderingRealTime: number = 0;
     renderedFrames: number = 0;
@@ -1124,12 +1126,16 @@ export class Player extends EventTarget {
         let lastUncountedTailNNN = this.lastUncountedTailNNN || chart.nnnList.head.next
         let lastCountedBeats = this.lastCountedBeats || 0;
         let combo = this.currentCombo;
-        if (!this.playing || this.time <= 1) {
+        // 时间倒回去了（拖进度条 / 重播）：游标已经跑到新位置后面，
+        // 不重置就会把"已经数过的"再叠加一遍 —— combo 和分数都会虚高
+        const rewound = Number.isFinite(this.lastComboBeats) && beats < this.lastComboBeats - 1e-6;
+        if (!this.playing || this.time <= 1 || rewound) {
             combo = 0;
             lastUncountedNNN = chart.nnnList.head.next;
             lastUncountedTailNNN = chart.nnnList.head.next;
             lastCountedBeats = 0;
         }
+        this.lastComboBeats = beats;
         const countUntil = chart.nnnList.getNodeAt(beats);
         if (!TC.lt(countUntil.startTime, lastUncountedNNN.startTime)) {
             for (let node: NNNOrTail = lastUncountedNNN; node.type !== NodeType.TAIL && node !== countUntil; node = node.next) {
@@ -1270,7 +1276,7 @@ export class Player extends EventTarget {
         if (flags & StatsOverlay.Timing) {
             hud.textAlign = "left";
             hud.textBaseline = "top";
-            hud.fillText(this.lastMeasuredFPSStr, 16, 16);
+            hud.fillText(this.lastMeasuredFPSStr, 36, 8);
         }
 
         // 左上第二行：纹理数 / 绘制调用 / 着色器趟数 / 后端
@@ -1280,12 +1286,12 @@ export class Player extends EventTarget {
             // 着色器趟数一般不会剧烈变化，这里直接用当帧的值，不做窗口平均
             const effectInfo = this.gpu ? `, ${this.lastEffectCount} shader` : "";
 
-            hud.textAlign = "left";
+            hud.textAlign = "right";
             hud.textBaseline = "top";
             hud.fillText(
                 `${this.renderedTextures} tex${drawCallInfo}${effectInfo}, ${this.rendererName}`,
-                16,
-                40
+                canvas.width - 36,
+                8
             );
         }
 
@@ -1296,7 +1302,7 @@ export class Player extends EventTarget {
             hud.fillText(
                 `${this.time.toFixed(2)}s ${this.renderingBeats.toFixed(2)}b`,
                 canvas.width / 2,
-                canvas.height - 16
+                canvas.height - 8
             );
         }
         hud.restore();
