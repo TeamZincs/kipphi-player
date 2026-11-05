@@ -1,12 +1,13 @@
 import { NoteType } from "kipphi";
 import { NOTE_HEIGHT, NOTE_WIDTH } from "./constants";
 
-// #default
+// #begin(default)
 const __IS_BROWSER = true;
-// #enddefault
+type ImageSource = Blob | string;
+// #end(default)
 
 
-/* #node {
+/* #only(render) {
 import { Canvas, Image, type CanvasRenderingContext2D } from "skia-canvas";
 async function createImageBitmap(s) {
     return s;
@@ -19,17 +20,17 @@ type OffscreenCanvas = Canvas;
 const OffscreenCanvas = Canvas;
 
 const __IS_BROWSER = false;
+type ImageSource = Blob | string | Buffer;
 } */
 const CELL_SIZE = 256;
 
-type ImageSource = Blob | string/* #node{ | Buffer} */;
 export class Images {
-    // #default
+// #begin(default)
     static readonly ANCHOR: ImageBitmap
     /** 多押 */
     static readonly BELOW: ImageBitmap
     // static readonly HIT_FX: ImageBitmap
-    // #enddefault
+// #end(default)
 
     static async loadAndOptimize({
         anchor, below
@@ -37,12 +38,12 @@ export class Images {
         anchor: ImageSource,
         below: ImageSource,
     }) {
-        // #default
+// #begin(default)
         // @ts-expect-error 只读是对外的
         Images.ANCHOR = await createImageBitmap(await Images.loadImage(anchor));
         // @ts-expect-error 只读是对外的
         Images.BELOW = await createImageBitmap(await Images.loadNoteImage(below));
-        // #enddefault
+// #end(default)
     }
     static async loadImage(src: ImageSource) {
         src = src instanceof Blob ? URL.createObjectURL(src) : src;
@@ -59,28 +60,28 @@ export class Images {
     static async loadNoteImage(src: ImageSource) {
         const img = await Images.loadImage(src);
         const canvas = new OffscreenCanvas(NOTE_WIDTH, NOTE_HEIGHT);
-        // #default
+// #begin(default)
         const w = img.naturalWidth;
         const h = img.naturalHeight;
-        // #enddefault
-        /* #node{
+// #end(default)
+/* #only(render) {
         const w = img.width;
         const h = img.height;
-        } */
+} */
         canvas.getContext("2d")
             .drawImage(img, NOTE_WIDTH / 2 - w / 2, NOTE_HEIGHT / 2 - h / 2, w, h);
         return canvas
     }
     static async loadHoldImage(src: ImageSource) {
         const img = await Images.loadImage(src);
-        // #default
+// #begin(default)
         const w = img.naturalWidth;
         const h = img.naturalHeight;
-        // #enddefault
-        /* #node{
+// #end(default)
+/* #only(render) {
         const w = img.width;
         const h = img.height;
-        } */
+} */
         const canvas = new OffscreenCanvas(NOTE_WIDTH, h);
         canvas.getContext("2d")
             .drawImage(img, NOTE_WIDTH / 2 - w / 2, 0, w, h);

@@ -1,4 +1,6 @@
-/* #node{import type { CanvasRenderingContext2D } from "skia-canvas";} */
+/* #only(render) {
+import type { CanvasRenderingContext2D } from "skia-canvas";
+} */
 
 export type Vector = [number, number];
 

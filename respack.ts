@@ -4,18 +4,18 @@ import YAML from "yaml";
 import { type PhiraRespackConfig, type PhiraRespackConfigExtended } from "./respack-phira";
 import { hex2rgb, NoteType } from "kipphi";
 import { Tinter } from "./tinter";
-// #default
+// #begin(default)
 import type { LayerContext2D } from "./context";
-// #enddefault
+// #end(default)
 
-// #default
+// #begin(default)
 const __IS_BROWSER = true;
 type ProcessedTexture = ImageBitmap | OffscreenCanvas;
 type FileBearer = Blob;
 type Cropped = ImageBitmap;
 type CanvasDrawSource = ImageBitmap | OffscreenCanvas;
 const toText = (blob: Blob) => blob.text();
-// #enddefault
+// #end(default)
 
 type HEX = number;
 
@@ -23,16 +23,15 @@ type HEX = number;
  * 画音符 / 打击特效用的上下文。
  * 浏览器端可能是 GPU 图层（LayerContext2D），Node 端是 skia-canvas 的 2D 上下文。
  */
-// #default
+// #begin(default)
 type NoteDrawContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | LayerContext2D;
-// #enddefault
-/* #node {
+// #end(default)
+/* #only(render) {
 type NoteDrawContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 } */
 
 
-/*
-#node {
+/* #only(render) {
 import { Image, Canvas, type CanvasRenderingContext2D } from "skia-canvas";
 type ImageBitmap = Image;
 type OffscreenCanvas = Canvas;
@@ -45,8 +44,7 @@ type FileBearer = Buffer;
 type Cropped = Canvas;
 const toText = (buffer: Buffer) => buffer.toString();
 type CanvasDrawSource = Canvas | Image;
-}
-*/
+} */
 
 export class Respack {
     TAP: ImageBitmap;
@@ -227,15 +225,15 @@ export class Respack {
         pack.spawnNoteDrawer();
         return pack;
     }
-    // #default
+// #begin(default)
     static async loadImage(blob: Blob) {
         if (!blob) {
             throw new Error("Blob is null or undefined");
         }
         return await createImageBitmap(blob);
     }
-    // #enddefault
-    /* #node{
+// #end(default)
+/* #only(render) {
     static async loadImage(buffer: Buffer) {
         if (!buffer) {
             throw new Error("Buffer is null or undefined");
@@ -251,8 +249,7 @@ export class Respack {
             img.onerror = () => reject(img);
         });
     }
-}
-    */
+} */
     async cropImage(image: ImageBitmap, x: number, y: number, width: number, height: number, tint?: number) {
         const canvas = new OffscreenCanvas(width, height);
         const context = canvas.getContext("2d");
