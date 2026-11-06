@@ -1631,11 +1631,11 @@ export class Player extends EventTarget {
      * @param renderingBeats 
      */
     // 画出来的那个 combo：autoplay 看谱面推的，可玩模式看判定结果
-    // #begin(default)
+// #begin(default)
     private displayCombo(): number {
         return this.currentCombo;
     }
-    // #end
+// #end
 /* #only(simulator) {
     private displayCombo(): number {
         return this.playState.combo;
@@ -1996,9 +1996,9 @@ export class Player extends EventTarget {
                 }
             }
             // autoplay：combo / 分数按谱面推过去
-            // #begin(default)
+// #begin(default)
             this.computeCombo(renderingBeats);
-            // #end
+// #end
 /* #only(simulator) {
             // 可玩模式：combo 来自判定结果，谱面那边不能再用「过了就是命中」的算法。
             // 写字段而不是局部变量 —— 后面画的时候 `const combo = this.currentCombo` 读的是它
@@ -2010,7 +2010,12 @@ export class Player extends EventTarget {
 
             const title = chart.name;
             const level = chart.level;
-            const combo = this.displayCombo();
+// #begin(default)
+            const combo = this.currentCombo;
+// #end
+/* #only(simulator) {
+            const combo = this.playState.combo;
+} */
             const hw = STANDARD_WIDTH / 2;
 
             // name

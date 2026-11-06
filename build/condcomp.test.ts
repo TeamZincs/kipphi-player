@@ -116,6 +116,40 @@ describe("parse / render", () => {
     });
 });
 
+describe("缩进的标记", () => {
+    // 类里有缩进的那种写法：标记前面有空格，必须照样认
+    const indented = [
+        "class Player {",
+        "    render() {",
+        "        // #begin(default)",
+        "        const combo = this.currentCombo;",
+        "        // #end",
+        "        /* #only(simulator) {",
+        "        const combo = this.playState.combo;",
+        "        } */",
+        "    }",
+        "}",
+        "",
+    ].join("\n");
+
+    it("带缩进的 #begin(default) 在 simulator 下要被回收成注释", () => {
+        const output = switchTo(indented, ["simulator"]).source;
+
+        expect(output).toContain("/* #only(default) {");
+        expect(output).toContain("// #begin(simulator)");
+        // 不能残留两份声明
+        expect(output.match(/const combo/g)?.length).toBe(2); // 一活一注释
+        expect(compile(indented, ["simulator"]).match(/const combo/g)?.length).toBe(1);
+    });
+
+    it("带缩进也幂等", () => {
+        const once = switchTo(indented, ["simulator"]).source;
+
+        expect(switchTo(once, ["simulator"]).changed).toBe(false);
+        expect(switchTo(switchTo(once, ["default"]).source, ["simulator"]).source).toBe(once);
+    });
+});
+
 describe("嵌套", () => {
     const nested = [
         "// #begin(a,b)",
