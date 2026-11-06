@@ -1988,8 +1988,9 @@ export class Player extends EventTarget {
             this.computeCombo(renderingBeats);
             // #end
             /* #only(simulator) {
-            // 可玩模式：combo 来自判定结果，谱面那边不能再用「过了就是命中」的算法
-            (this as any).combo = this.playState.combo;
+            // 可玩模式：combo 来自判定结果，谱面那边不能再用「过了就是命中」的算法。
+            // 写字段而不是局部变量 —— 后面画的时候 `const combo = this.currentCombo` 读的是它
+            this.currentCombo = this.playState.combo;
             } */
             const WHITE = [255, 255, 255] as RGB;
             chartUI.font = "32px phigros"
