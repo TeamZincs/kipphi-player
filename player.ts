@@ -410,7 +410,6 @@ export function playTick(player: Player): void {
     }
 
     playAdvance(state);
-    playDrawHits(player);
 }
 
 // 打击特效：0.3 秒内淡出，按标准坐标画在基础层上
@@ -425,7 +424,8 @@ function playDrawHits(player: Player): void {
 
     if (state.hitEffects.length === 0) return;
 
-    const context = player.context;
+    // 打击特效归在 HIT_EFFECT_LAYER（autoplay 那套也画在这儿），不能画在 base 层
+    const context = player.layers[HIT_EFFECT_LAYER][1];
 
     context.save();
     context.setTransform(player.baseMatrix);
@@ -1975,6 +1975,12 @@ export class Player extends EventTarget {
         }
         context.save()
         // drawLine(hitContext, 0, 900, 1350, 0);
+
+        /* #only(simulator) {
+        // 打击特效必须在**合帧之前**画：之前塞在 playTick（render 末尾）里、
+        // 还画在 base 层，早就过了 flush，所以一帧都看不见
+        playDrawHits(this);
+        } */
 
         if (!this.gpu) {
             // GPU 模式下图层各自带 z，交给 GPU 排序，不需要手动合成
