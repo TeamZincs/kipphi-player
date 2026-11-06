@@ -44,8 +44,21 @@ interface PlayTarget {
     kind: PlayKind;
     // 判定时刻（毫秒）
     timeMs: number;
+    // hold 的结束时刻（毫秒），非 hold 与 timeMs 相同
+    endMs: number;
     isHold: boolean;
 }
+
+// 尾巴判定的 hold：头判过了、还没结算
+interface PlayHold {
+    target: PlayTarget;
+    touchId: number;
+    // 头判出来的等级，尾巴结算时用它
+    grade: PlayGrade;
+}
+
+// hold 最后这么多毫秒不要求按住
+const PLAY_HOLD_TAIL = 200;
 
 interface PlayTouch {
     id: number;
@@ -64,7 +77,8 @@ interface PlayTouch {
 export interface PlayState {
     // 只读谱面的外面挂的全部状态
     judged: Map<Note, PlayGrade>;
-    holding: Set<Note>;
+    // 头判过、等尾巴的 hold
+    holding: Map<Note, PlayHold>;
     touches: Map<number, PlayTouch>;
 
     targets: PlayTarget[];
@@ -91,7 +105,7 @@ export function createPlayState(
 ): PlayState {
     return {
         judged: new Map(),
-        holding: new Set(),
+        holding: new Map(),
         touches: new Map(),
         targets: [],
         settled: new Set(),
@@ -146,6 +160,7 @@ function playBuildIndex(player: Player): void {
                                     line,
                                     kind,
                                     timeMs: TC.toSeconds(note.startTime) * 1000,
+                                    endMs: TC.toSeconds(note.endTime) * 1000,
                                     isHold: holds,
                                 });
                             }
@@ -172,26 +187,27 @@ function playAdvance(state: PlayState): void {
     }
 }
 
-function playSettle(
-    player: Player,
-    state: PlayState,
-    target: PlayTarget,
-    grade: PlayGrade,
-): void {
-    state.settled.add(target);
-    state.judged.set(target.note, grade);
-
+// 计分只有这一处：hold 的尾巴结算也走它
+function playCount(state: PlayState, grade: PlayGrade): void {
     if (grade === "miss") {
         state.miss++;
         state.combo = 0;
-    } else {
-        state.combo++;
-        state.maxCombo = Math.max(state.maxCombo, state.combo);
 
-        if (grade === "perfect") state.perfect++;
-        else state.good++;
+        return;
     }
 
+    state.combo++;
+    state.maxCombo = Math.max(state.maxCombo, state.combo);
+
+    if (grade === "perfect") state.perfect++;
+    else state.good++;
+}
+
+// 结算一个音符：标记、计分、游标前移
+function playSettle(state: PlayState, target: PlayTarget, grade: PlayGrade): void {
+    state.settled.add(target);
+    state.judged.set(target.note, grade);
+    playCount(state, grade);
     playAdvance(state);
 }
 
@@ -241,21 +257,51 @@ export function playTick(player: Player): void {
 
         if (!target || !playCanJudge(target, nowMs, touch)) continue;
 
-        const delta = nowMs - target.timeMs;
-        const abs = Math.abs(delta);
+        const abs = Math.abs(nowMs - target.timeMs);
         const grade: PlayGrade = abs <= state.perfectMs ? "perfect" : "good";
 
-        playSettle(player, state, target, grade);
+        // 打击音跟着判定走
+        player.audioProcessor.playNoteSound(
+            target.note.type as NoteType,
+            TC.toBeats(target.note.startTime),
+        );
+
+        // 够长的 hold：头判完先挂起，等尾巴才计 combo
+        if (target.isHold && target.endMs - target.timeMs >= PLAY_HOLD_TAIL) {
+            state.settled.add(target);
+            state.judged.set(target.note, grade);
+            state.holding.set(target.note, { target, touchId: touch.id, grade });
+            playAdvance(state);
+        } else {
+            // 不足 0.2s 的 hold 和 tap 等效
+            playSettle(state, target, grade);
+        }
 
         if (target.kind === "flick") {
             touch.armed = false;
             touch.used = true;
         }
-
-        if (target.isHold) state.holding.add(target.note);
     }
 
-    // 2. 过了 Good 窗口还没判的算漏
+    // 2. hold：按到 endMs - 0.2s 就算完成；提前松手算 miss
+    for (const [note, hold] of state.holding) {
+        const releaseMs = hold.target.endMs - PLAY_HOLD_TAIL;
+
+        if (nowMs >= releaseMs) {
+            state.holding.delete(note);
+            playCount(state, hold.grade);
+
+            continue;
+        }
+
+        if (!state.touches.has(hold.touchId)) {
+            state.holding.delete(note);
+            state.judged.set(note, "miss");
+            playCount(state, "miss");
+        }
+    }
+
+    // 3. 过了 Good 窗口还没判的算漏
     for (let i = state.cursor; i < state.targets.length; i++) {
         const target = state.targets[i]!;
 
@@ -263,7 +309,7 @@ export function playTick(player: Player): void {
         if (state.settled.has(target)) continue;
         if (nowMs - target.timeMs <= state.goodMs) continue;
 
-        playSettle(player, state, target, "miss");
+        playSettle(state, target, "miss");
     }
 
     playAdvance(state);
