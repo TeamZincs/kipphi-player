@@ -169,6 +169,9 @@ function playBuildIndex(player: Player): void {
 
     // `TC` 只有 `toBeats`，TimeT → 秒要走谱面自己的 TimeCalculator
     const tc = chart.timeCalculator;
+    // 同一条 hold 可能同时挂在 nnLists / hnLists 里，按音符去重：
+    // 一个音符只能算一份物量（否则分数分母、combo 总数都会虚高）
+    const seen = new Set<Note>();
 
     for (const line of chart.judgeLines) {
         for (const holds of [false, true]) {
@@ -182,9 +185,12 @@ function playBuildIndex(player: Player): void {
 
                     if (notes) {
                         for (const note of notes) {
+                            if (seen.has(note)) continue;
+
                             const kind = PLAY_KIND[note.type];
 
                             if (kind) {
+                                seen.add(note);
                                 state.targets.push({
                                     note,
                                     line,
@@ -354,8 +360,9 @@ export function playTick(player: Player): void {
             size: player.hitEffectSize,
         });
 
-        // 够长的 hold：头判完先挂起，等尾巴才计 combo
-        if (target.isHold && target.endMs - target.timeMs >= PLAY_HOLD_TAIL) {
+        // hold 一律等尾巴结算（一个 hold = 一个物量、一个 combo）：
+        // 头判完先挂起；不足 0.2s 的那种 releaseMs 已经过去，下一帧扫描时立刻结算
+        if (target.isHold) {
             state.settled.add(target);
             state.judged.set(target.note, grade);
             state.holding.set(target.note, { target, touchId: touch.id, grade });
@@ -2487,9 +2494,13 @@ export class Player extends EventTarget {
                 // 打击特效
                 if (beats > 0) {
                     if (list instanceof HNList) {
+                        // 可玩模式下打击特效由 playDrawHits 按判定结果画，
+                        // 不再让 autoplay 按「过了就算命中」给每个音符铺一遍
+                        // #begin(default)
                         this.renderHoldHitEffects(myMatrix, list, beats, hitRenderLimitBeats, beats, timeCalculator)
                     } else {
                         this.renderHitEffects(myMatrix, list, hitRenderLimitBeats, beats, timeCalculator)
+                        // #end
                     }
                 }
                 // console.timeEnd("Rendering hit effects");
