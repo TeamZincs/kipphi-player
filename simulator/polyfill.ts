@@ -1,1 +1,1 @@
-export * from "../polyfill";
+import "../polyfill";
