@@ -28,6 +28,351 @@ import { Coordinate, identity, Matrix33 } from "./matrix";
 import { drawNthFrame, Images } from "./image";
 import { type Vector } from "./util";
 import { NOTE_HEIGHT, NOTE_WIDTH } from "./constants";
+
+/* #only(simulator) {
+// ===================== 可玩模式（判定） =====================
+// Player 本身是纯 autoplay，可玩的部分全部塞进这段条件编译块里：
+// 判定状态、输入、准备场景。谱面（Note / JudgeLine）只读，
+// 任何判定结果都只写进 PlayState，不回写谱面模型。
+
+export type PlayGrade = "perfect" | "good" | "miss";
+export type PlayKind = "tap" | "hold" | "flick" | "drag";
+
+interface PlayTarget {
+    note: Note;
+    line: JudgeLine;
+    kind: PlayKind;
+    // 判定时刻（毫秒）
+    timeMs: number;
+    isHold: boolean;
+}
+
+interface PlayTouch {
+    id: number;
+    // 标准坐标（1350 宽那一套）
+    x: number;
+    // 速度：标准坐标/秒
+    speed: number;
+    lastX: number;
+    lastAt: number;
+    // 超过阈值才有 flick 资格
+    armed: boolean;
+    // 本次加速的资格已经用掉，回落之后才会恢复
+    used: boolean;
+}
+
+export interface PlayState {
+    // 只读谱面的外面挂的全部状态
+    judged: Map<Note, PlayGrade>;
+    holding: Set<Note>;
+    touches: Map<number, PlayTouch>;
+
+    targets: PlayTarget[];
+    settled: Set<PlayTarget>;
+    cursor: number;
+
+    perfect: number;
+    good: number;
+    miss: number;
+    combo: number;
+    maxCombo: number;
+
+    perfectMs: number;
+    goodMs: number;
+    flickSpeed: number;
+    offsetMs: number;
+}
+
+export function createPlayState(
+    perfectMs = 80,
+    goodMs = 160,
+    flickSpeed = 2200,
+    offsetMs = 0,
+): PlayState {
+    return {
+        judged: new Map(),
+        holding: new Set(),
+        touches: new Map(),
+        targets: [],
+        settled: new Set(),
+        cursor: 0,
+        perfect: 0,
+        good: 0,
+        miss: 0,
+        combo: 0,
+        maxCombo: 0,
+        perfectMs,
+        goodMs,
+        flickSpeed,
+        offsetMs,
+    };
+}
+
+const PLAY_KIND: Record<number, PlayKind> = {
+    [NoteType.tap]: "tap",
+    [NoteType.hold]: "hold",
+    [NoteType.flick]: "flick",
+    [NoteType.drag]: "drag",
+};
+
+// 摊平谱面里的所有音符，按时间排序。只读，不改 Note 一个字段
+function playBuildIndex(player: Player): void {
+    const state = player.playState;
+    const chart = player.chart;
+
+    state.targets.length = 0;
+    state.settled.clear();
+    state.cursor = 0;
+
+    if (!chart) return;
+
+    for (const line of chart.judgeLines) {
+        for (const holds of [false, true]) {
+            const lists = holds ? line.hnLists : line.nnLists;
+
+            for (const list of lists.values()) {
+                let node = list.head.next as any;
+
+                while (node && node.type !== NodeType.TAIL) {
+                    const notes: Note[] | undefined = node.notes;
+
+                    if (notes) {
+                        for (const note of notes) {
+                            const kind = PLAY_KIND[note.type];
+
+                            if (kind) {
+                                state.targets.push({
+                                    note,
+                                    line,
+                                    kind,
+                                    timeMs: TC.toSeconds(note.startTime) * 1000,
+                                    isHold: holds,
+                                });
+                            }
+                        }
+                    }
+
+                    node = node.next;
+                }
+            }
+        }
+    }
+
+    state.targets.sort((a, b) => a.timeMs - b.timeMs);
+}
+
+// 音符大致落在标准坐标系的哪个横坐标上（旋转判定线只取平移分量）
+function playNoteX(target: PlayTarget): number {
+    return target.line.transformedX + target.note.positionX;
+}
+
+function playAdvance(state: PlayState): void {
+    while (state.cursor < state.targets.length && state.settled.has(state.targets[state.cursor]!)) {
+        state.cursor++;
+    }
+}
+
+function playSettle(
+    player: Player,
+    state: PlayState,
+    target: PlayTarget,
+    grade: PlayGrade,
+): void {
+    state.settled.add(target);
+    state.judged.set(target.note, grade);
+
+    if (grade === "miss") {
+        state.miss++;
+        state.combo = 0;
+    } else {
+        state.combo++;
+        state.maxCombo = Math.max(state.maxCombo, state.combo);
+
+        if (grade === "perfect") state.perfect++;
+        else state.good++;
+    }
+
+    playAdvance(state);
+}
+
+// 找这个触点当下该判的音符头；多个候选取位置最近的
+function playPick(state: PlayState, nowMs: number, touch: PlayTouch): PlayTarget | null {
+    let best: PlayTarget | null = null;
+    let bestDistance = Infinity;
+
+    for (let i = state.cursor; i < state.targets.length; i++) {
+        const target = state.targets[i]!;
+
+        if (target.timeMs - nowMs > state.goodMs) break;
+        if (state.settled.has(target)) continue;
+        if (nowMs - target.timeMs > state.goodMs) continue;
+
+        const distance = Math.abs(playNoteX(target) - touch.x);
+
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            best = target;
+        }
+    }
+
+    return best;
+}
+
+function playCanJudge(target: PlayTarget, nowMs: number, touch: PlayTouch): boolean {
+    // flick 必须先加速到阈值；drag 要等音符到点才判，没到就留到下一帧
+    if (target.kind === "flick") return touch.armed && !touch.used;
+    if (target.kind === "drag") return target.timeMs <= nowMs;
+
+    return true;
+}
+
+// 每帧推进一次判定（由 render() 里调）
+export function playTick(player: Player): void {
+    const state = player.playState;
+
+    if (state.targets.length === 0 && player.chart) playBuildIndex(player);
+    if (!player.playing) return;
+
+    const nowMs = player.time * 1000 + state.offsetMs;
+
+    // 1. 触点能判的先判
+    for (const touch of state.touches.values()) {
+        const target = playPick(state, nowMs, touch);
+
+        if (!target || !playCanJudge(target, nowMs, touch)) continue;
+
+        const delta = nowMs - target.timeMs;
+        const abs = Math.abs(delta);
+        const grade: PlayGrade = abs <= state.perfectMs ? "perfect" : "good";
+
+        playSettle(player, state, target, grade);
+
+        if (target.kind === "flick") {
+            touch.armed = false;
+            touch.used = true;
+        }
+
+        if (target.isHold) state.holding.add(target.note);
+    }
+
+    // 2. 过了 Good 窗口还没判的算漏
+    for (let i = state.cursor; i < state.targets.length; i++) {
+        const target = state.targets[i]!;
+
+        if (target.timeMs - nowMs > state.goodMs) break;
+        if (state.settled.has(target)) continue;
+        if (nowMs - target.timeMs <= state.goodMs) continue;
+
+        playSettle(player, state, target, "miss");
+    }
+
+    playAdvance(state);
+}
+
+function playToStandard(player: Player, event: PointerEvent): number {
+    const rect = player.canvas.getBoundingClientRect();
+    const ratio = STANDARD_WIDTH / Math.max(rect.width, 1);
+
+    return (event.clientX - rect.left) * ratio;
+}
+
+function playPointerDown(player: Player, event: PointerEvent): void {
+    const x = playToStandard(player, event);
+
+    player.playState.touches.set(event.pointerId, {
+        id: event.pointerId,
+        x,
+        speed: 0,
+        lastX: x,
+        lastAt: performance.now(),
+        armed: false,
+        used: false,
+    });
+}
+
+function playPointerMove(player: Player, event: PointerEvent): void {
+    const touch = player.playState.touches.get(event.pointerId);
+
+    if (!touch) return;
+
+    const state = player.playState;
+    const x = playToStandard(player, event);
+    const now = performance.now();
+    const dt = Math.max(now - touch.lastAt, 1) / 1000;
+
+    touch.speed = Math.abs(x - touch.lastX) / dt;
+    touch.x = x;
+    touch.lastX = x;
+    touch.lastAt = now;
+
+    if (touch.speed >= state.flickSpeed) {
+        // 加速到阈值：给 flick 资格（上次用掉之后要等回落才会重新给）
+        if (!touch.used) touch.armed = true;
+    } else {
+        touch.armed = false;
+        touch.used = false;
+    }
+}
+
+function playPointerUp(player: Player, event: PointerEvent): void {
+    const touch = player.playState.touches.get(event.pointerId);
+
+    if (touch) player.playState.touches.delete(event.pointerId);
+}
+
+export function playAttach(player: Player): void {
+    const canvas = player.canvas;
+
+    if (player.playAttached) return;
+
+    player.playAttached = true;
+    canvas.addEventListener("pointerdown", player.playDown);
+    canvas.addEventListener("pointermove", player.playMove);
+    canvas.addEventListener("pointerup", player.playUp);
+    canvas.addEventListener("pointercancel", player.playUp);
+}
+
+export function playDetach(player: Player): void {
+    const canvas = player.canvas;
+
+    if (!player.playAttached) return;
+
+    player.playAttached = false;
+    canvas.removeEventListener("pointerdown", player.playDown);
+    canvas.removeEventListener("pointermove", player.playMove);
+    canvas.removeEventListener("pointerup", player.playUp);
+    canvas.removeEventListener("pointercancel", player.playUp);
+    player.playState.touches.clear();
+}
+
+// 进入谱面前的场景：盖一层「点击开始」，等到 pointerdown 才放行
+export async function playReady(player: Player): Promise<void> {
+    const canvas = player.canvas;
+    const context = canvas.getContext("2d");
+
+    if (!context) return;
+
+    context.save();
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    context.fillStyle = "#000A";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.fillStyle = "#FFF";
+    context.textAlign = "center";
+    context.textBaseline = "middle";
+    context.font = `${Math.round(canvas.height / 14)}px phigros`;
+    context.fillText("点击开始", canvas.width / 2, canvas.height / 2);
+    context.restore();
+
+    await new Promise<void>((resolve) => {
+        const once = (): void => {
+            canvas.removeEventListener("pointerdown", once);
+            resolve();
+        };
+
+        canvas.addEventListener("pointerdown", once);
+    });
+}
+} */
 import type { Respack } from "./respack";
 import "./polyfill";
 import type { VideoFrameSource } from "./video";
@@ -796,8 +1141,30 @@ export class Player extends EventTarget {
     playing: boolean;
 
     /* #only(simulator) {
-    // 模拟器把判定结果回灌给播放器（打击特效 / 音效）用；不带模拟器时这个字段不存在
-    simulatorJudge: ((result: unknown) => void) | null = null;
+    // 可玩模式：谱面只读，判定状态全在这个对象里（见文件顶部那段条件编译块）
+    readonly playState: PlayState = createPlayState();
+    // 输入有没有挂上，避免重复绑定
+    playAttached = false;
+
+    // 进准备场景，点一下才开始
+    async startPlay(): Promise<void> {
+        if (this.playState.targets.length === 0) playBuildIndex(this);
+
+        await playReady(this);
+        playAttach(this);
+        this.play();
+    }
+
+    // 退出可玩模式：摘输入、暂停；战绩还在 this.playState 里，想看随时看
+    stopPlay(): void {
+        playDetach(this);
+        this.pause();
+    }
+
+    // 输入回调要固定引用，挂/摘才配得上
+    readonly playDown = (event: PointerEvent): void => playPointerDown(this, event);
+    readonly playMove = (event: PointerEvent): void => playPointerMove(this, event);
+    readonly playUp = (event: PointerEvent): void => playPointerUp(this, event);
     } */
     background: ImageBitmap;
     blurredBackground: ProcessedTexture;
@@ -1552,6 +1919,10 @@ export class Player extends EventTarget {
                 + `实例 ${stats?.instances ?? 0}，批次 ${stats?.batches ?? 0}）`);
         }
 // #end(default)
+
+        /* #only(simulator) {
+        playTick(this);
+        } */
 
         this.dispatchEvent(new Event("drawn"));
 
