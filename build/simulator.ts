@@ -53,15 +53,8 @@ for (const name of files) {
     }
 }
 
-console.log(`[simulator] 编译 ${compiled} 个、转发 ${forwarded} 个 → ${OUT_DIR}/`);
+// 只生成 TS，不打包：这个库只分发源码，消费者自己用 vite / bun 去构建
+console.log(`[simulator] 编译 ${compiled} 个、转发 ${forwarded} 个 → ${OUT_DIR}/（只有 .ts）`);
 
-// 再交给 bun 打包（入口是编译后的那份）
-const build = Bun.spawnSync(
-    ["bun", "build", join(OUT_DIR, "index.ts"), "--outfile", join(OUT_DIR, "index.js"), "--external", "kipphi"],
-    { stdout: "inherit", stderr: "inherit" },
-);
-
-process.exit(build.exitCode ?? 0);
-
-// 让 `dirname` 的导入不被 tree-shake 抱怨
+// 让 `dirname` 的导入不被 lint 抱怨（打包那步去掉后暂时用不上）
 void dirname;

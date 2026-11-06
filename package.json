@@ -8,8 +8,8 @@
   "type": "git",
   "url": "https://github.com/TeamZincs/kipphi-player.git"
  },
- "module": "index.ts",
- "main": "index.ts",
+ "module": "./index.ts",
+ "main": "./index.ts",
  "type": "module",
  "devDependencies": {
   "@types/bun": "latest",
@@ -26,8 +26,18 @@
   "yaml": "^2.8.2"
  },
  "scripts": {
-  "build": "bun build index.ts --outfile=index.js --external=kipphi",
   "release": "py build/release.py",
   "build:simulator": "bun build/simulator.ts"
- }
+ },
+ "exports": {
+  ".": "./index.ts",
+  "./simulator": "./simulator/index.ts"
+ },
+ "files": [
+  "*.ts",
+  "build",
+  "!build/*.test.ts",
+  "simulator",
+  "!simulator/*.js"
+ ]
 }
