@@ -1946,7 +1946,9 @@ export class Player extends EventTarget {
 
             chartUI.font = "40px phigros";
             // score
-            const score = combo / chart.maxCombo * 100_0000;
+
+            // 可玩模式：分数由判定算出来（playUpdateScore），不再按 combo 估算
+            const score = this.playState.score;
             const text = score.toFixed(0).padStart(7, "0")
             chartUI.textBaseline = "top";
             setTransformAlphaScaleColor(chart.scoreAttach, WHITE, identity.translate(hw - 39, -hh + 30))
