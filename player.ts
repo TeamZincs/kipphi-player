@@ -60,6 +60,10 @@ interface PlayHold {
 // hold 最后这么多毫秒不要求按住
 const PLAY_HOLD_TAIL = 200;
 
+// Phigros 是**垂直判定**：以音符所在的那条轴线为中心，一条无限长的带状区域都能判，
+// 带宽取画布宽度的 1/5（这里是半宽，标准坐标下）。
+const PLAY_BAND_HALF = STANDARD_WIDTH / 5 / 2;
+
 interface PlayHit {
     // 标准坐标
     x: number;
@@ -209,6 +213,20 @@ function playNotePoint(target: PlayTarget): { x: number; y: number } {
     return { x: point.x, y: point.y };
 }
 
+// 触点离音符轴线的横向距离：把触点变到判定线的局部坐标系，只比 x
+// （垂直判定 —— 沿带状区域无限长，纵向的分量不算）
+function playNoteDistance(target: PlayTarget, touch: PlayTouch): number {
+    const matrix = target.line.renderMatrix;
+
+    if (!matrix) {
+        return Math.abs(target.line.transformedX + target.note.positionX - touch.x);
+    }
+
+    const local = new Coordinate(touch.x, touch.y).mul(matrix.invert());
+
+    return Math.abs(local.x - target.note.positionX);
+}
+
 function playAdvance(state: PlayState): void {
     while (state.cursor < state.targets.length && state.settled.has(state.targets[state.cursor]!)) {
         state.cursor++;
@@ -251,8 +269,10 @@ function playPick(state: PlayState, nowMs: number, touch: PlayTouch): PlayTarget
         if (state.settled.has(target)) continue;
         if (nowMs - target.timeMs > state.goodMs) continue;
 
-        const point = playNotePoint(target);
-        const distance = Math.hypot(point.x - touch.x, point.y - touch.y);
+        // 垂直判定：只比触点离音符轴线的横向距离，超出带宽就当没点中
+        const distance = playNoteDistance(target, touch);
+
+        if (distance > PLAY_BAND_HALF) continue;
 
         if (distance < bestDistance) {
             bestDistance = distance;
