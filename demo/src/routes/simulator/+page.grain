@@ -1,0 +1,139 @@
+<script>
+    /*
+     * 可玩模拟器页
+     *
+     * 和根页面（自动播放）的区别只有两点：
+     *
+     *   1. `Player` 从 **simulator 构建**（`../../../../simulator/index`）里拿 ——
+     *      可玩逻辑在 `#only(simulator)` 块里，普通构建里根本没有 `startPlay()`
+     *   2. 解包、资源、音频还是复用 `session`，它们和两边的 Player 用的是同一批模块
+     *      （`simulator/audio.ts` 只是转发 `../audio`），实例可以直接传
+     *
+     * 先跑一次 `bun run build:simulator` 生成 `simulator/`（产物入库，正常不用重复跑）。
+     */
+    import { getSession, type DemoSession } from "../../session";
+    import { Player } from "../../../../simulator/index";
+
+    let status = $state("选一个谱面压缩包");
+    let canvasEl: HTMLCanvasElement | null = null;
+    let session: DemoSession | null = null;
+    let player: Player | null = null;
+    let playing = $state(false);
+    let frame = 0;
+
+    /** 每帧画一次；Player 自己不管节拍，交给宿主 */
+    function loop(): void {
+        player?.render();
+        frame = requestAnimationFrame(loop);
+    }
+
+    async function load(file: File): Promise<void> {
+        status = "正在解压…";
+
+        session = await getSession();
+
+        try {
+            const prepared = await session.load(file, (line) => (status = line));
+            const target = canvasEl;
+
+            if (!target) return;
+
+            // 和 `session.play()` 一样的建法，只是 Player 来自可玩构建
+            player = await Player.create(
+                target,
+                session.audioProcessor,
+                prepared.audioElement,
+                prepared.background,
+                session.respack,
+                { renderer: prepared.renderer },
+            );
+
+            player.use(prepared.adapter);
+            await player.receive(prepared.chart);
+
+            status = "点「开始」进入准备场景";
+
+            if (!frame) loop();
+        } catch (error) {
+            status = `加载失败：${(error as Error).message}`;
+        }
+    }
+
+    async function start(): Promise<void> {
+        if (!player) return;
+
+        // 准备场景（「点击开始」）→ 点一下才开始计时
+        await player.startPlay();
+        playing = true;
+        status = "进行中";
+    }
+
+    function stop(): void {
+        player?.stopPlay();
+        playing = false;
+        status = "已停止";
+    }
+</script>
+
+<div class="page">
+    <h1>可玩模拟器</h1>
+
+    <div class="bar">
+        <input
+            type="file"
+            accept=".zip,.pez,.phira"
+            onchange={(event) => {
+                const file = (event.target as HTMLInputElement).files?.[0];
+
+                if (file) load(file);
+            }}
+        >
+        <button onclick={start} disabled={playing}>开始</button>
+        <button onclick={stop} disabled={!playing}>停止</button>
+        <a href={import.meta.env.BASE_URL} style="color: #66ccff">回自动播放</a>
+    </div>
+
+    <p class="status">{status}</p>
+
+    <canvas
+        class="screen"
+        bind:this={canvasEl}
+        width="1350"
+        height="900"
+        style="touch-action: none"
+    ></canvas>
+</div>
+
+<style>
+    .page {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 12px;
+        padding: 16px;
+        background: #111;
+        color: #eee;
+        min-height: 100vh;
+        box-sizing: border-box;
+    }
+
+    .bar {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        flex-wrap: wrap;
+    }
+
+    .status {
+        margin: 0;
+        opacity: 0.8;
+    }
+
+    .screen {
+        width: 100%;
+        max-width: 900px;
+        aspect-ratio: 3 / 2;
+        background: #000;
+        touch-action: none;
+    }
+</style>
