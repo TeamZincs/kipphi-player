@@ -1,8 +1,10 @@
 /* #only(simulator) {
 import { NodeType, NoteType, TC, type Chart, type JudgeLine, type Note } from "kipphi";
 
-import { STANDARD_WIDTH } from "./constants";
 import type { Player } from "./player";
+
+/** 标准谱面宽度（和 `player.ts` 里的同名常量一致） */
+const STANDARD_WIDTH = 1350;
 
 /**
  * 可玩模拟器：判定 + 进入谱面前的准备场景
