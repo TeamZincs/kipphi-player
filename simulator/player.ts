@@ -183,6 +183,8 @@ function playBuildIndex(player: Player): void {
                     if (notes) {
                         for (const note of notes) {
                             if (seen.has(note)) continue;
+                            // 假音符只用来表演，不参与判定、也不该进物量
+                            if (note.isFake) continue;
 
                             const kind = PLAY_KIND[note.type];
 
