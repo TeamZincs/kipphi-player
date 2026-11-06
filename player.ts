@@ -60,10 +60,20 @@ interface PlayHold {
 // hold 最后这么多毫秒不要求按住
 const PLAY_HOLD_TAIL = 200;
 
+interface PlayHit {
+    // 标准坐标
+    x: number;
+    y: number;
+    // 判定时刻（秒，渲染时间轴）
+    at: number;
+    size: number;
+}
+
 interface PlayTouch {
     id: number;
     // 标准坐标（1350 宽那一套）
     x: number;
+    y: number;
     // 速度：标准坐标/秒
     speed: number;
     lastX: number;
@@ -84,6 +94,11 @@ export interface PlayState {
     targets: PlayTarget[];
     settled: Set<PlayTarget>;
     cursor: number;
+    // 索引是按哪个 chart 建的：换谱面（receive）之后要重建
+    builtFor: Chart | null;
+
+    // 还没消失的打击特效
+    hitEffects: PlayHit[];
 
     perfect: number;
     good: number;
@@ -110,6 +125,8 @@ export function createPlayState(
         targets: [],
         settled: new Set(),
         cursor: 0,
+        builtFor: null,
+        hitEffects: [],
         perfect: 0,
         good: 0,
         miss: 0,
@@ -176,9 +193,20 @@ function playBuildIndex(player: Player): void {
     state.targets.sort((a, b) => a.timeMs - b.timeMs);
 }
 
-// 音符大致落在标准坐标系的哪个横坐标上（旋转判定线只取平移分量）
-function playNoteX(target: PlayTarget): number {
-    return target.line.transformedX + target.note.positionX;
+// 音符头落在标准坐标系的哪一点：走判定线自己的矩阵，旋转过的线也跟着转
+function playNotePoint(target: PlayTarget): { x: number; y: number } {
+    const matrix = target.line.renderMatrix;
+
+    if (!matrix) {
+        return {
+            x: target.line.transformedX + target.note.positionX,
+            y: target.line.transformedY,
+        };
+    }
+
+    const point = new Coordinate(target.note.positionX, 0).mul(matrix);
+
+    return { x: point.x, y: point.y };
 }
 
 function playAdvance(state: PlayState): void {
@@ -223,7 +251,8 @@ function playPick(state: PlayState, nowMs: number, touch: PlayTouch): PlayTarget
         if (state.settled.has(target)) continue;
         if (nowMs - target.timeMs > state.goodMs) continue;
 
-        const distance = Math.abs(playNoteX(target) - touch.x);
+        const point = playNotePoint(target);
+        const distance = Math.hypot(point.x - touch.x, point.y - touch.y);
 
         if (distance < bestDistance) {
             bestDistance = distance;
@@ -246,7 +275,12 @@ function playCanJudge(target: PlayTarget, nowMs: number, touch: PlayTouch): bool
 export function playTick(player: Player): void {
     const state = player.playState;
 
-    if (state.targets.length === 0 && player.chart) playBuildIndex(player);
+    // 换了谱面（receive 之后）就得重建：音符是从 chart 摊出来的
+    if (state.builtFor !== player.chart) {
+        playBuildIndex(player);
+        state.builtFor = player.chart;
+    }
+
     if (!player.playing) return;
 
     const nowMs = player.time * 1000 + state.offsetMs;
@@ -265,6 +299,15 @@ export function playTick(player: Player): void {
             target.note.type as NoteType,
             TC.toBeats(target.note.startTime),
         );
+
+        // 打击特效：只记一笔，画的时候按时间衰减
+        const hitPoint = playNotePoint(target);
+        state.hitEffects.push({
+            x: hitPoint.x,
+            y: hitPoint.y,
+            at: player.time,
+            size: player.hitEffectSize,
+        });
 
         // 够长的 hold：头判完先挂起，等尾巴才计 combo
         if (target.isHold && target.endMs - target.timeMs >= PLAY_HOLD_TAIL) {
@@ -313,23 +356,56 @@ export function playTick(player: Player): void {
     }
 
     playAdvance(state);
+    playDrawHits(player);
 }
 
-function playToStandard(player: Player, event: PointerEvent): number {
+// 打击特效：0.3 秒内淡出，按标准坐标画在基础层上
+function playDrawHits(player: Player): void {
+    const state = player.playState;
+
+    if (state.hitEffects.length === 0) return;
+
+    for (let i = state.hitEffects.length - 1; i >= 0; i--) {
+        if (player.time - state.hitEffects[i]!.at > 0.3) state.hitEffects.splice(i, 1);
+    }
+
+    if (state.hitEffects.length === 0) return;
+
+    const context = player.context;
+
+    context.save();
+    context.setTransform(player.baseMatrix);
+    for (const hit of state.hitEffects) {
+        (player.respack.hitDrawer as any)(
+            context,
+            hit.x,
+            hit.y,
+            hit.size,
+            player.time - hit.at,
+        );
+    }
+    context.restore();
+}
+
+function playToStandard(player: Player, event: PointerEvent): { x: number; y: number } {
     const rect = player.canvas.getBoundingClientRect();
     const ratio = STANDARD_WIDTH / Math.max(rect.width, 1);
 
-    return (event.clientX - rect.left) * ratio;
+    return {
+        x: (event.clientX - rect.left) * ratio,
+        y: (event.clientY - rect.top) * ratio,
+    };
 }
 
 function playPointerDown(player: Player, event: PointerEvent): void {
-    const x = playToStandard(player, event);
+    const point = playToStandard(player, event);
 
     player.playState.touches.set(event.pointerId, {
         id: event.pointerId,
-        x,
+        x: point.x,
+        y: point.y,
         speed: 0,
-        lastX: x,
+        lastX: point.x,
         lastAt: performance.now(),
         armed: false,
         used: false,
@@ -342,13 +418,14 @@ function playPointerMove(player: Player, event: PointerEvent): void {
     if (!touch) return;
 
     const state = player.playState;
-    const x = playToStandard(player, event);
+    const point = playToStandard(player, event);
     const now = performance.now();
     const dt = Math.max(now - touch.lastAt, 1) / 1000;
 
-    touch.speed = Math.abs(x - touch.lastX) / dt;
-    touch.x = x;
-    touch.lastX = x;
+    touch.speed = Math.hypot(point.x - touch.x, point.y - touch.y) / dt;
+    touch.x = point.x;
+    touch.y = point.y;
+    touch.lastX = point.x;
     touch.lastAt = now;
 
     if (touch.speed >= state.flickSpeed) {
