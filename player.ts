@@ -112,6 +112,8 @@ export interface PlayState {
     miss: number;
     combo: number;
     maxCombo: number;
+    // 分数，公式见 playUpdateScore
+    score: number;
 
     perfectMs: number;
     goodMs: number;
@@ -139,6 +141,7 @@ export function createPlayState(
         miss: 0,
         combo: 0,
         maxCombo: 0,
+        score: 0,
         perfectMs,
         goodMs,
         flickSpeed,
@@ -244,6 +247,7 @@ function playCount(state: PlayState, grade: PlayGrade): void {
     if (grade === "miss") {
         state.miss++;
         state.combo = 0;
+        playUpdateScore(state);
 
         return;
     }
@@ -253,6 +257,21 @@ function playCount(state: PlayState, grade: PlayGrade): void {
 
     if (grade === "perfect") state.perfect++;
     else state.good++;
+    playUpdateScore(state);
+}
+
+// 分数 = 10_0000 * (最大曾达到的 combo / 物量) + 90_0000 * (Perfect / 物量 + 0.5 * Good / 物量)
+function playUpdateScore(state: PlayState): void {
+    const total = state.targets.length;
+
+    if (total === 0) {
+        state.score = 0;
+
+        return;
+    }
+
+    state.score = 100000 * (state.maxCombo / total)
+        + 900000 * (state.perfect / total + 0.5 * state.good / total);
 }
 
 // 结算一个音符：标记、计分、游标前移
@@ -2534,6 +2553,10 @@ export class Player extends EventTarget {
         this.lastUnplayedNNNode = node;
     }
     renderHitEffects(matrix: Matrix33, tree: NNList, startBeats: number, endBeats: number, timeCalculator: TimeCalculator) {
+        /* #only(simulator) {
+        // 可玩模式：打击特效由 playDrawHits 按判定结果画，不再走 autoplay 的「过了就算命中」
+        return;
+        } */
         let noteNode = tree.getNodeAt(startBeats, true);
         const { respack, renderingTime, hitEffectNoFollows } = this;
         const hitContext = this.layers[HIT_EFFECT_LAYER][1];
@@ -2575,6 +2598,10 @@ export class Player extends EventTarget {
      * @returns 
      */
     renderHoldHitEffects(matrix: Matrix33, tree: HNList, beats: number, startBeats: number, endBeats: number, timeCalculator: TimeCalculator) {
+        /* #only(simulator) {
+        // 可玩模式：打击特效由 playDrawHits 按判定结果画，不再走 autoplay 的「过了就算命中」
+        return;
+        } */
         const start = tree.getNodeAt(startBeats, true);
         const { respack, renderingTime, hitEffectNoFollows } = this;
         const hitContext = this.layers[HIT_EFFECT_LAYER][1];
@@ -2697,9 +2724,19 @@ export class Player extends EventTarget {
         if (!note.above) {
             context.scale(1, -1);
         }
+        /* #only(simulator) {
+        // 判 miss 的音符压暗：autoplay 里它一直是亮的，可玩模式要能看出「这个漏了」
+        if (this.playState.judged.get(note) === "miss") {
+            context.globalAlpha = 0.35;
+        } else if (opac) {
+            context.globalAlpha = note.alpha / 255;
+        }
+        } */
+        // #begin(default)
         if (opac) {
             context.globalAlpha = note.alpha / 255;
         }
+        // #end
         if (note.type === NoteType.hold) {
             positionY = isJudging ? zero : positionY;
             length = isJudging ? (endpositionY - zero) : length;
