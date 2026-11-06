@@ -41,7 +41,8 @@ for (const name of files) {
     const source = readFileSync(name, "utf-8").replaceAll("\r\n", "\n").replaceAll("\r", "\n");
     const target = join(OUT_DIR, name);
 
-    if (hasMarkers(source)) {
+    // 入口必须编译：它自己可能没有标记，但它的 `./player` 要解析到 simulator/ 里那份
+    if (name === "index.ts" || hasMarkers(source)) {
         writeFileSync(target, compile(source, ["simulator"]), "utf-8");
         compiled++;
     } else {
