@@ -1986,6 +1986,7 @@ export class Player extends EventTarget {
             }
             // autoplay：combo / 分数按谱面推过去
             this.computeCombo(renderingBeats);
+            const WHITE = [255, 255, 255] as RGB;
             chartUI.font = "32px phigros"
             chartUI.textAlign = "left";
 
