@@ -27,6 +27,7 @@
  },
  "scripts": {
   "build": "bun build index.ts --outfile=index.js --external=kipphi",
-  "release": "py build/release.py"
+  "release": "py build/release.py",
+  "build:simulator": "bun build/simulator.ts"
  }
 }

@@ -582,7 +582,6 @@ const RENDER_SCOPE = 1000;
 
 const COMBO_TEXT = "KIPPHI";
 
-
 const CURVE_NODE_SHAPE: [number, number][] = [[-5, -5], [-5, 5], [5, 5], [5, -5], [0, -14]];
 
 const STANDARD_WIDTH =  1350;
@@ -1318,7 +1317,6 @@ export class Player extends EventTarget {
     lastBeats: number;
     lastRenderingBeats: number;
 
-
     greenLine: number = 0;
 
     currentCombo: number = 0;
@@ -1630,17 +1628,6 @@ export class Player extends EventTarget {
      * 这是少有的一个非无状态的方法。
      * @param renderingBeats 
      */
-    // 画出来的那个 combo：autoplay 看谱面推的，可玩模式看判定结果
-// #begin(default)
-    private displayCombo(): number {
-        return this.currentCombo;
-    }
-// #end
-/* #only(simulator) {
-    private displayCombo(): number {
-        return this.playState.combo;
-    }
-} */
 
     computeCombo(renderingBeats: number) {
         const {chart} = this;
@@ -1921,7 +1908,6 @@ export class Player extends EventTarget {
             context.restore()
         })();
 
-
         // 画出渲染范围圆
         context.strokeStyle = "#66ccff";
         context.beginPath();
@@ -1996,15 +1982,7 @@ export class Player extends EventTarget {
                 }
             }
             // autoplay：combo / 分数按谱面推过去
-// #begin(default)
             this.computeCombo(renderingBeats);
-// #end
-/* #only(simulator) {
-            // 可玩模式：combo 来自判定结果，谱面那边不能再用「过了就是命中」的算法。
-            // 写字段而不是局部变量 —— 后面画的时候 `const combo = this.currentCombo` 读的是它
-            this.currentCombo = this.playState.combo;
-} */
-            const WHITE = [255, 255, 255] as RGB;
             chartUI.font = "32px phigros"
             chartUI.textAlign = "left";
 
@@ -2060,7 +2038,6 @@ export class Player extends EventTarget {
                 chartUI.font = "24px phigros";
                 setTransformAlphaScaleColor(chart.comboAttach, WHITE, identity.translate(0, -hh + 95))
                 chartUI.fillText(COMBO_TEXT, 0, 0);
-
 
             }
             chartUI.restore();
@@ -2293,7 +2270,6 @@ export class Player extends EventTarget {
 
         const hasText = !!judgeLine.extendedLayer.text;
         const hasUIAttached = judgeLine.hasAttachUI;
-
 
         if (hasText && alpha > 0) {
             const textContent = judgeLine.extendedLayer.text.getValueAtBySecs(beats, seconds, timeCalculator) as string;
@@ -2702,7 +2678,6 @@ export class Player extends EventTarget {
             zero = note.yOffset;
         }
 
-
         positionY = -positionY;
         endpositionY = -endpositionY
         zero = -zero;
@@ -2810,7 +2785,6 @@ export class Player extends EventTarget {
             gpu.flush();
         }
     }
-
 
     /** 已经提醒过「未注册」的着色器名 */
     private readonly warnedShaders = new Set<string>();
@@ -3116,6 +3090,4 @@ export class Player extends EventTarget {
         this.tinter.destroy();
     }
 }
-
-
 
