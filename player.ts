@@ -61,8 +61,11 @@ interface PlayHold {
 const PLAY_HOLD_TAIL = 200;
 
 // Phigros 是**垂直判定**：以音符所在的那条轴线为中心，一条无限长的带状区域都能判，
-// 带宽取画布宽度的 1/5（这里是半宽，标准坐标下）。
-const PLAY_BAND_HALF = STANDARD_WIDTH / 5 / 2;
+// 带宽取画布宽度的 1/5（这里是半宽：1350 / 5 / 2 = 135）。
+//
+// 不能写成 `STANDARD_WIDTH / 5 / 2` —— 那个常量在文件更下面才声明，
+// 模块级 const 在这里求值会撞上 TDZ（Cannot access before initialization）。
+const PLAY_BAND_HALF = 135;
 
 interface PlayHit {
     // 标准坐标
