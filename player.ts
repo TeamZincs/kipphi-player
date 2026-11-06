@@ -1630,6 +1630,18 @@ export class Player extends EventTarget {
      * 这是少有的一个非无状态的方法。
      * @param renderingBeats 
      */
+    // 画出来的那个 combo：autoplay 看谱面推的，可玩模式看判定结果
+    // #begin(default)
+    private displayCombo(): number {
+        return this.currentCombo;
+    }
+    // #end
+/* #only(simulator) {
+    private displayCombo(): number {
+        return this.playState.combo;
+    }
+} */
+
     computeCombo(renderingBeats: number) {
         const {chart} = this;
         const beats = renderingBeats;
@@ -1987,18 +1999,18 @@ export class Player extends EventTarget {
             // #begin(default)
             this.computeCombo(renderingBeats);
             // #end
-            /* #only(simulator) {
+/* #only(simulator) {
             // 可玩模式：combo 来自判定结果，谱面那边不能再用「过了就是命中」的算法。
             // 写字段而不是局部变量 —— 后面画的时候 `const combo = this.currentCombo` 读的是它
             this.currentCombo = this.playState.combo;
-            } */
+} */
             const WHITE = [255, 255, 255] as RGB;
             chartUI.font = "32px phigros"
             chartUI.textAlign = "left";
 
             const title = chart.name;
             const level = chart.level;
-            const combo = this.currentCombo;
+            const combo = this.displayCombo();
             const hw = STANDARD_WIDTH / 2;
 
             // name
