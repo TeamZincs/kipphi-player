@@ -88,9 +88,11 @@ const check = Bun.spawnSync(
 const report = `${check.stdout?.toString() ?? ""}${check.stderr?.toString() ?? ""}`;
 // `respack.ts` 的 drawImage 重载在 TS 5 下本来就报 TS2349，与 simulator 无关，
 // 不能让它把整个构建卡住；其它文件的错误一律视为失败
+// 只看我们自己生成的文件：`kipphi` 现在直接吃 src，它自己那堆既有错误（bpm.ts 的
+// `next` 覆盖、easing.ts 的调用参数）不该由这里负责
 const errors = report
     .split(/\r?\n/)
-    .filter((line) => /error TS\d+/.test(line))
+    .filter((line) => /^simulator\/[^(]+\(\d+,\d+\): error TS\d+/.test(line))
     .filter((line) => !line.startsWith("simulator/respack.ts"));
 
 if ((check.exitCode ?? 1) !== 0) console.log(report.trim());

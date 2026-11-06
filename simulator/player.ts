@@ -161,6 +161,9 @@ function playBuildIndex(player: Player): void {
 
     if (!chart) return;
 
+    // `TC` 只有 `toBeats`，TimeT → 秒要走谱面自己的 TimeCalculator
+    const tc = chart.timeCalculator;
+
     for (const line of chart.judgeLines) {
         for (const holds of [false, true]) {
             const lists = holds ? line.hnLists : line.nnLists;
@@ -180,8 +183,8 @@ function playBuildIndex(player: Player): void {
                                     note,
                                     line,
                                     kind,
-                                    timeMs: TC.toSeconds(note.startTime) * 1000,
-                                    endMs: TC.toSeconds(note.endTime) * 1000,
+                                    timeMs: tc.toSeconds(TC.toBeats(note.startTime)) * 1000,
+                                    endMs: tc.toSeconds(TC.toBeats(note.endTime)) * 1000,
                                     isHold: holds,
                                 });
                             }
