@@ -39,10 +39,8 @@ jobs:
       - name: 安装播放器依赖
         run: bun install
 
-      # demo 里 import 的是 ".."，走根 package.json 的 main（index.js），
-      # 所以要先构建播放器本体
-      - name: 构建播放器
-        run: bun run build
+      # demo 里 import 的是 ".."，直接吃 TS 源码（根 package.json 的 main 指向 index.ts）——
+      # 播放器本体不再打包，转译交给 vite，这一步不用了
 
       - name: 安装 demo 依赖
         run: bun install
