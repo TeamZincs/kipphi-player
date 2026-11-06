@@ -19,9 +19,9 @@ import {
     Op,
     VideoScale
 } from "kipphi";
-// #begin(default)
+// #begin(default,simulator)
 import { AudioProcessor } from "./audio";
-// #end(default)
+// #end
 import { Tinter } from "./tinter";
 import { drawLine, innerProduct, rgb, rgba } from "./util";
 import { Coordinate, identity, Matrix33 } from "./matrix";
@@ -524,9 +524,9 @@ import type { VideoFrameSource } from "./video";
 import { Canvas, type CanvasRenderingContext2D, type Image, type ImageData } from "skia-canvas";
 import { AudioProcessor } from "./audioProcessor";
 } */
-// #begin(default)
+// #begin(default,simulator)
 import { AnyGPUContext2D, type EffectRequest, type EffectShader, type EffectUniforms, type LayerContext2D } from "./context";
-// #end(default)
+// #end
 
 /**
  * 绘图上下文：
@@ -534,9 +534,9 @@ import { AnyGPUContext2D, type EffectRequest, type EffectShader, type EffectUnif
  * - Node：skia-canvas 的 `CanvasRenderingContext2D`
  */
 type PlayContext2D = CanvasRenderingContext2D
-// #begin(default)
+// #begin(default,simulator)
     | LayerContext2D
-// #end(default)
+// #end
     ;
 
 /**
@@ -544,9 +544,9 @@ type PlayContext2D = CanvasRenderingContext2D
  * 浏览器端就是 `AnyGPUContext2D`；Node 端没有 GPU 后端，占用一个 any 占位，
  * 这样共享代码里的 `this.gpu` 在浏览器端仍然是有类型的。
  */
-// #begin(default)
+// #begin(default,simulator)
 type GPUContext2D = AnyGPUContext2D;
-// #end(default)
+// #end
 /* #only(render) {
 type GPUContext2D = any;
 } */
@@ -591,10 +591,10 @@ const BASE_LINE_LENGTH = 4050;
 const getVector = (theta: number): [Vector, Vector] => [[Math.cos(theta), Math.sin(theta)], [-Math.sin(theta), Math.cos(theta)]]
 type HEX = number;
 
-// #begin(default)
+// #begin(default,simulator)
 type ProcessedTexture = OffscreenCanvas | ImageBitmap;
 const __IS_BROWSER = true;
-// #end(default)
+// #end
 /* #only(render) {
 type HTMLCanvasElement = Canvas;
 type OffscreenCanvas = Canvas;
@@ -626,7 +626,7 @@ const GPU_Z_OVERLAY = 10;
 const GPU_Z_MAX = 11;
 const NO_LAYER_INDICES = [HOLD_LAYER, DRAG_LAYER, TAP_LAYER, FLICK_LAYER, HIT_EFFECT_LAYER, TEXTURE_BOUNDS_LAYER, CHART_UI_LAYER];
 
-// #begin(default)
+// #begin(default,simulator)
 
 /**
  * 内置特效着色器（Phira 的 `effect.shader` 名字）。
@@ -1080,7 +1080,7 @@ const EFFECT_CHAINS: Record<string, (uniforms: EffectUniforms) => EffectRequest[
         { shader: "#blur-y", uniforms },
     ],
 };
-// #end(default)
+// #end
 
 /** kipphi 的操作列表（`Op.OperationList`），编辑器的资源变更就是从它发出来的 */
 type OperationList = Op.OperationList;
@@ -1147,7 +1147,7 @@ export interface PlayerOptions {
     strictVideoSync?: boolean;
 }
 
-// #begin(default)
+// #begin(default,simulator)
 /**
  * 资源适配器：谱面用到的贴图 / 视频 / 着色器都从这里取。
  *
@@ -1171,7 +1171,7 @@ export interface ResourceAdapter {
     /** 取一个自定义特效着色器（路径与 `chart.scanAllShaders()` 一致，以 `/` 开头） */
     shader?(path: string): Promise<EffectShader | null>;
 }
-// #end(default)
+// #end
 /* #only(render) {
 // 资源适配器：Node 端没有 GPU，不需要着色器
 export interface ResourceAdapter {
@@ -1205,7 +1205,7 @@ class ResourceSyncWatcher {
             }
         });
 
-// #begin(default)
+// #begin(default,simulator)
         // 新增特效 / 换着色器
         this.hook(Op.EffectAddOperation, (operation, direction) => {
             if (direction === "do") void this.player.loadShader(operation.effect.shader);
@@ -1215,7 +1215,7 @@ class ResourceSyncWatcher {
                 void this.player.loadShader(operation.value as string);
             }
         });
-// #end(default)
+// #end
 
         // 视频通道换片：插入一段新值，或改某一段的值
         const isVideoName = (sequence: unknown) => sequence !== undefined && sequence === this.player.chart?.video.name;
@@ -1267,11 +1267,11 @@ export class Player extends EventTarget {
     static debugTiming = false;
     tinter: Tinter = new Tinter('line');
     chart: Chart;
-// #begin(default)
+// #begin(default,simulator)
     audio: HTMLAudioElement;
-// #end(default)
+// #end
     audioProcessor: AudioProcessor;
-// #begin(default)
+// #begin(default,simulator)
     /**
      * 离线渲染用的时钟（秒，未加 offset）
      *
@@ -1280,10 +1280,10 @@ export class Player extends EventTarget {
      * 传 `null` 恢复成跟随音频。
      */
     offlineTime: number | null = null;
-// #end(default)
+// #end
     playing: boolean;
 
-    /* #only(simulator) {
+/* #only(simulator) {
     // 可玩模式：谱面只读，判定状态全在这个对象里（见文件顶部那段条件编译块）
     readonly playState: PlayState = createPlayState();
     // 输入有没有挂上，避免重复绑定
@@ -1308,7 +1308,7 @@ export class Player extends EventTarget {
     readonly playDown = (event: PointerEvent): void => playPointerDown(this, event);
     readonly playMove = (event: PointerEvent): void => playPointerMove(this, event);
     readonly playUp = (event: PointerEvent): void => playPointerUp(this, event);
-    } */
+} */
     background: ImageBitmap;
     blurredBackground: ProcessedTexture;
     noteSize: number;
@@ -1327,7 +1327,7 @@ export class Player extends EventTarget {
     lastCountedBeats: number = 0;
     /** 上一次算 combo 时的拍数：比它小 = 时间倒回去了，游标要整体重置 */
     lastComboBeats: number = Number.NaN;
-// #begin(default)
+// #begin(default,simulator)
     lastRenderingRealTime: number = 0;
     renderedFrames: number = 0;
     lastMeasuredFPSStr: string = "N/A (N/A, longest N/A)";
@@ -1341,7 +1341,7 @@ export class Player extends EventTarget {
     /** 最近一个统计窗口内平均每帧的 draw call 数，显示用 */
     averageDrawCalls: number = 0;
     private drawCallsInWindow: number = 0;
-// #end(default)
+// #end
     showsInfo = true;
     showsLineID = false;
     showsRenderingBaseline = false;
@@ -1426,9 +1426,9 @@ export class Player extends EventTarget {
     constructor(
         canvas: HTMLCanvasElement,
         audioProcessor: AudioProcessor,
-// #begin(default)
+// #begin(default,simulator)
         audio: HTMLAudioElement,
-// #end(default)
+// #end
         background: ImageBitmap,
         public respack: Respack,
         options: PlayerOptions & { gpu?: GPUContext2D } = {},
@@ -1437,11 +1437,11 @@ export class Player extends EventTarget {
         this.canvas = canvas
         this.audioProcessor = audioProcessor;
 
-// #begin(default)
+// #begin(default,simulator)
         this.gpu = options.gpu ?? null;
         // 严格等视频解码：见 PlayerOptions.strictVideoSync（默认关，开着拖条会迟钝）
         this.strictVideoSync = options.strictVideoSync ?? false;
-// #end(default)
+// #end
 
         if (this.gpu) {
             // 图层直接就是 GPU 图层，按 z 排序，不再需要中间画布
@@ -1476,12 +1476,12 @@ export class Player extends EventTarget {
         this.noteSize = NOTE_WIDTH;
         this.noteHeight = NOTE_HEIGHT;
         this.hitEffectSize = this.noteSize * 1.3;
-// #begin(default)
+// #begin(default,simulator)
         this.audio = audio;
         this.audio.addEventListener("ended", () => {
             this.playing = false;
         })
-// #end(default)
+// #end
     }
 
     /**
@@ -1499,14 +1499,14 @@ export class Player extends EventTarget {
     static async create(
         canvas: HTMLCanvasElement,
         audioProcessor: AudioProcessor,
-// #begin(default)
+// #begin(default,simulator)
         audio: HTMLAudioElement,
-// #end(default)
+// #end
         background: ImageBitmap,
         respack: Respack,
         options: PlayerOptions = {},
     ): Promise<Player> {
-// #begin(default)
+// #begin(default,simulator)
         const preference = options.renderer ?? "auto";
         if (Player.gpuEnabled && preference !== "canvas2d") {
             try {
@@ -1525,10 +1525,10 @@ export class Player extends EventTarget {
                 }
             }
         }
-// #end(default)
-// #begin(default)
+// #end
+// #begin(default,simulator)
         return new Player(canvas, audioProcessor, audio, background, respack, { ...options, gpu: null });
-// #end(default)
+// #end
 /* #only(render) {
         return new Player(canvas, audioProcessor, background, respack, { ...options, gpu: null });
 } */
@@ -1562,11 +1562,11 @@ export class Player extends EventTarget {
     playbackRate: number = 1;
 } */
     get time(): number {
-// #begin(default)
+// #begin(default,simulator)
         // 录制时走 offlineTime，正常播放时跟随音频
         const current = this.offlineTime ?? this.audio.currentTime ?? 0;
         return current - this.chart.offset / 1000 + this.baseOffset;
-// #end(default)
+// #end
 /* #only(render) {
         return this.audioCurrentTime - this.chart.offset / 1000 + this.baseOffset;
 } */
@@ -1580,17 +1580,17 @@ export class Player extends EventTarget {
         this.audio.currentTime = time + this.chart.offset / 1000 - this.baseOffset;
     }
     get renderingBeats(): number {
-// #begin(default)
+// #begin(default,simulator)
         return this.chart.timeCalculator.secondsToBeats(this.renderingTime);
-// #end(default)
+// #end
 /* #only(render) {
         return this.chart.timeCalculator.secondsToBeats(this.time + this.renderingOffset * this.playbackRate)
 } */
     }
     get renderingTime(): number {
-// #begin(default)
+// #begin(default,simulator)
         return this.time + this.renderingOffset * this.audio.playbackRate;
-// #end(default)
+// #end
 /* #only(render) {
         return this.time + this.renderingOffset * this.playbackRate;
 } */
@@ -1744,7 +1744,7 @@ export class Player extends EventTarget {
         await found.source.prepare(found.time);
     }
 
-// #begin(default)
+// #begin(default,simulator)
     /**
      * 调试覆盖层：帧率 / 帧时间 / 时间码，按 {@linkcode Player.showStats} 的位选画
      *
@@ -1818,7 +1818,7 @@ export class Player extends EventTarget {
         }
         hud.restore();
     }
-// #end(default)
+// #end
 
     /** 画一帧（同步）。背景视频要提前用 {@linkcode prepareVideo} 等解码 */
     render() {
@@ -1826,11 +1826,11 @@ export class Player extends EventTarget {
             return;
         }
 
-// #begin(default)
+// #begin(default,simulator)
         this.map = new Map();
         const start = performance.now();
         this.renderedTextures = 0;
-// #end(default)
+// #end
         const context = this.context;
         const chart = this.chart;
         const renderingBeats = this.renderingBeats;
@@ -1983,7 +1983,14 @@ export class Player extends EventTarget {
                     chartUI.fillStyle = rgb(fill[0] * color[0] / 255, fill[1] * color[1] / 255, fill[2] * color[2] / 255);
                 }
             }
+            // autoplay：combo / 分数按谱面推过去
+            // #begin(default)
             this.computeCombo(renderingBeats);
+            // #end
+            /* #only(simulator) {
+            // 可玩模式：combo 来自判定结果，谱面那边不能再用「过了就是命中」的算法
+            (this as any).combo = this.playState.combo;
+            } */
             const WHITE = [255, 255, 255] as RGB;
             chartUI.font = "32px phigros"
             chartUI.textAlign = "left";
@@ -2041,11 +2048,11 @@ export class Player extends EventTarget {
             chartUI.restore();
         }
         // 真正的覆盖层：只放帧率和时间，z 高于所有谱面图层，永远不受特效影响
-// #begin(default)
+// #begin(default,simulator)
         if (this.showStats) this.drawStats(performance.now() - start);
-// #end(default)
+// #end
 
-// #begin(default)
+// #begin(default,simulator)
         // 收集到的绘制在这里一次性排序、合批、实例化绘制，然后清空图层记录
         // 特效要在 flush 前设置好：区间内的图层会先进离屏纹理再过着色器
         this.applyEffects(renderingBeats);
@@ -2061,11 +2068,11 @@ export class Player extends EventTarget {
                 + `（记录 ${(flushStart - start).toFixed(1)}ms / 提交 ${(end - flushStart).toFixed(1)}ms，`
                 + `实例 ${stats?.instances ?? 0}，批次 ${stats?.batches ?? 0}）`);
         }
-// #end(default)
+// #end
 
-        /* #only(simulator) {
+/* #only(simulator) {
         playTick(this);
-        } */
+} */
 
         this.dispatchEvent(new Event("drawn"));
 
@@ -2329,9 +2336,9 @@ export class Player extends EventTarget {
 
         // Draw Anchor
 
-// #begin(default)
+// #begin(default,simulator)
         context.drawImage(Images.ANCHOR, -10, -10);
-// #end(default)
+// #end
         // if (this.showsLineID) {
         //     context.save();
         //     context.fillStyle = "white";
@@ -2477,11 +2484,11 @@ export class Player extends EventTarget {
      * @returns 
      */
     playSounds() {
-// #begin(default)
+// #begin(default,simulator)
         if (!this.playing) {
             return;
         }
-// #end(default)
+// #end
         const beats = this.beats;
         const timeCalculator = this.chart.timeCalculator;
         const lastNNN: NNNOrTail = this.lastUnplayedNNNode;
@@ -2717,11 +2724,11 @@ export class Player extends EventTarget {
         }
         
         // 不再使用叠加的方法
-// #begin(default)
+// #begin(default,simulator)
         if (!note.above) {
             context.drawImage(Images.BELOW, positionX - half, (positionY * ratio - NOTE_HEIGHT / 2), size, NOTE_HEIGHT);
         }
-// #end(default)
+// #end
         context.restore()
         
     }
@@ -2736,7 +2743,7 @@ export class Player extends EventTarget {
         context.drawImage(bitmap, 0, 0);
         return canvas;
     }
-// #begin(default)
+// #begin(default,simulator)
 
     /**
      * 把所有已知纹理事先传到 GPU。
@@ -2900,7 +2907,7 @@ export class Player extends EventTarget {
         this.playing = false
         this.dispatchEvent(new Event("pause"));
     }
-// #end(default)
+// #end
 
     /**
      * 设置资源适配器。
@@ -2972,10 +2979,10 @@ export class Player extends EventTarget {
         this.chart = chart;
         this.lastUnplayedNNNode = chart.nnnList.head.next;
         await this.syncResources();
-// #begin(default)
+// #begin(default,simulator)
         // 纹理已经全部解码好，趁现在（加载阶段）就传到 GPU，别留到播放第一帧
         this.warmup();
-// #end(default)
+// #end
     }
 
     /**
@@ -2998,9 +3005,9 @@ export class Player extends EventTarget {
         try {
             for (const name of chart.scanAllTextures()) await this.loadTexture(name);
             for (const name of chart.scanAllVideos()) await this.loadVideo(name);
-// #begin(default)
+// #begin(default,simulator)
             for (const path of chart.scanAllShaders()) await this.loadShader(path);
-// #end(default)
+// #end
         } finally {
             this.syncingResources = false;
             if (this.syncPending) {
@@ -3035,7 +3042,7 @@ export class Player extends EventTarget {
         if (video) this.videoMapping.set(name, video);
     }
 
-// #begin(default)
+// #begin(default,simulator)
     /**
      * 取一个自定义特效着色器并注册（已有则跳过）
      * @internal
@@ -3055,7 +3062,7 @@ export class Player extends EventTarget {
         }
         gpu.addShader(shader);
     }
-// #end(default)
+// #end
 
     private warnNoAdapter() {
         this.warnResourceOnce("no-adapter",

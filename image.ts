@@ -1,10 +1,10 @@
 import { NoteType } from "kipphi";
 import { NOTE_HEIGHT, NOTE_WIDTH } from "./constants";
 
-// #begin(default)
+// #begin(default,simulator)
 const __IS_BROWSER = true;
 type ImageSource = Blob | string;
-// #end(default)
+// #end
 
 
 /* #only(render) {
@@ -25,12 +25,12 @@ type ImageSource = Blob | string | Buffer;
 const CELL_SIZE = 256;
 
 export class Images {
-// #begin(default)
+// #begin(default,simulator)
     static readonly ANCHOR: ImageBitmap
     /** 多押 */
     static readonly BELOW: ImageBitmap
     // static readonly HIT_FX: ImageBitmap
-// #end(default)
+// #end
 
     static async loadAndOptimize({
         anchor, below
@@ -38,12 +38,12 @@ export class Images {
         anchor: ImageSource,
         below: ImageSource,
     }) {
-// #begin(default)
+// #begin(default,simulator)
         // @ts-expect-error 只读是对外的
         Images.ANCHOR = await createImageBitmap(await Images.loadImage(anchor));
         // @ts-expect-error 只读是对外的
         Images.BELOW = await createImageBitmap(await Images.loadNoteImage(below));
-// #end(default)
+// #end
     }
     static async loadImage(src: ImageSource) {
         src = src instanceof Blob ? URL.createObjectURL(src) : src;
@@ -60,10 +60,10 @@ export class Images {
     static async loadNoteImage(src: ImageSource) {
         const img = await Images.loadImage(src);
         const canvas = new OffscreenCanvas(NOTE_WIDTH, NOTE_HEIGHT);
-// #begin(default)
+// #begin(default,simulator)
         const w = img.naturalWidth;
         const h = img.naturalHeight;
-// #end(default)
+// #end
 /* #only(render) {
         const w = img.width;
         const h = img.height;
@@ -74,10 +74,10 @@ export class Images {
     }
     static async loadHoldImage(src: ImageSource) {
         const img = await Images.loadImage(src);
-// #begin(default)
+// #begin(default,simulator)
         const w = img.naturalWidth;
         const h = img.naturalHeight;
-// #end(default)
+// #end
 /* #only(render) {
         const w = img.width;
         const h = img.height;

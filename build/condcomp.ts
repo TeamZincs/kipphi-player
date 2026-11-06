@@ -1,213 +1,245 @@
-import { readFileSync, writeFileSync } from "fs";
-import { EOL } from "os";
+import { readFileSync, writeFileSync } from "node:fs";
+import { EOL } from "node:os";
 
+/**
+ * 条件编译
+ *
+ * 源码里同时放着「默认构建」和「其它变体（如 simulator / render）」的代码，
+ * 靠两种标记区分：
+ *
+ * ```
+ * // #begin(default,simulator)      ← 激活区（当前这份源码按这个 tag 集合构建）
+ * ...代码...
+ * // #end
+ *
+ * /* #only(render) {                ← 休眠区（块注释，正常编译时是注释）
+ * ...代码...
+ * } *\/
+ * ```
+ *
+ * **语义**：一个块参与构建，当且仅当它的 tag 集合与目标 tag 集合**有交集**。
+ *
+ * 两个命令：
+ *
+ * - `switch <tags>`：把源码**就地**改成「按 tags 激活」的样子（改完就能直接 `bun build`）
+ * - `compile <tags> <in>:<out>`：不动源码，输出一份只有激活内容的副本
+ *
+ * `switch` 是幂等的：第一次会把文件规整成标准形态（标记行不留多余空格、
+ * tag 之间用一个逗号且不空格、块内内容一个字不动），之后再怎么切都是逐字节相同的。
+ */
 
-function error(s: string): never {
-    console.error(s);
+/** 一个块：要么激活，要么休眠，内容原样保存 */
+interface Block {
+    tags: string[];
+    /** 块内内容，按行存，不含标记行 */
+    content: string[];
+    /** 前面的普通行（可能为空） */
+    lead: string[];
+}
+
+/** `#begin` / `#only` 的标记行 */
+const BEGIN = /^\/\/\s*#begin\(([^)]*)\)\s*$/;
+const END = /^\/\/\s*#end(?:\(([^)]*)\))?\s*$/;
+/** 休眠块的开头：`/* #only(tags) {` */
+const ONLY_OPEN = /^\s*\/\*\s*#only\(([^)]*)\)\s*\{\s*$/;
+/** 休眠块的结尾：`} *\/` */
+const ONLY_CLOSE = /^\s*\}\s*\*\/\s*$/;
+
+function fail(message: string, line?: number): never {
+    console.error(line === undefined ? message : `${message}（第 ${line} 行）`);
     process.exit(1);
 }
 
-function switchTo(source: string, tag: string) {
+/** `default, simulator` → `["default","simulator"]`，去空去重保序 */
+export function parseTags(raw: string): string[] {
+    const tags = raw
+        .split(",")
+        .map((tag) => tag.trim())
+        .filter((tag) => tag.length > 0);
 
-    if (source.includes(`#begin(${tag})`)) {
-        error("已经是这个tag了");
-    }
-    
-    const lines = source.split('\n');
-    const result: string[] = [];
-    let i = 0;
-    let inBeforeBlock = false;
-
-    let buf: string[] = [];
-    let beforeTag!: string;
-
-    while (i < lines.length) {
-        const trimmed = lines[i].trim();
-
-        
-
-        // 检查是否是 //#begin(default) 开始标记
-        if (trimmed.startsWith('//')) {
-            if (!inBeforeBlock) {
-                const m = trimmed.match(/#begin\((.*?)\)/)?.[1]
-                if (m) {
-                    if (typeof beforeTag !== "undefined" && beforeTag !== m) {
-                        error(`出现了多个活跃的条件编译标签：${beforeTag} 和 ${m}。位于第 ${i + 1} 行`);
-                    }
-                    beforeTag = m;
-                    inBeforeBlock = true;
-                } else {
-                    result.push(lines[i]);
-                }
-            } else {
-                const m = trimmed.match(/#end\((!?.*?)\)/)?.[1]
-                if (m) {
-                    if (m === beforeTag) {
-                        inBeforeBlock = false;
-                        result.push(`/* #only(${beforeTag}) {\n${buf.join('\n')}\n} */`)
-                        buf = [];
-                    } else {
-                        error(`出现了多个活跃的条件编译标签：${beforeTag} 和 ${m}。位于第 ${i + 1} 行`)
-                    }
-                } else {
-                    buf.push(lines[i]);
-                }
-            }
-            i++;
-            continue;
-        }
-
-        if (inBeforeBlock) {
-            buf.push(lines[i].replaceAll("*/", "* /"));
-            i++;
-            continue;
-        }
-
-
-
-        // 普通行，保留
-        result.push(lines[i]);
-        i++;
-    }
-    source = result.join('\n');
-    
-    const regex = new RegExp(`(?<=\n|^) *\\/\\*\\s*#only\\(${tag}\\)\\s*\\{([\\s\\S]*?)\\}\\s*\\*\\/ *(?=\n)`, 'g');
-    source = source.replace(regex, (match, innerContent) => {
-        let trimmed;
-        if (!(trimmed = innerContent.match(/^ *\n([\s\S]*?)\n *$/)?.[1])) {
-            error("#only块不宜写作行内形式。块内内容：" + innerContent);
-        }
-        // 返回注释内的内容
-        return `// #begin(${tag})\n` + trimmed.replaceAll("* /", "*/")+ `\n// #end(${tag})`;
-    });
-    const tryFind = source.indexOf(`#only(${tag})`);
-    if (tryFind !== -1) {
-        error(`仍有未处理干净的#only(${tag})块：${source.substring(tryFind, tryFind + 50)}`)
-    }
-    return source;
+    return [...new Set(tags)];
 }
 
-function compile(source: string, tag: string) {
-    const lines = source.split('\n');
-    const result: string[] = [];
-    let i = 0;
-    let inBeforeBlock = false;
-
-    let buf: string[] = [];
-    let beforeTag!: string;
-
-    while (i < lines.length) {
-        const trimmed = lines[i].trim();
-
-        // 检查是否是 //#begin(default) 开始标记
-        if (trimmed.startsWith('//')) {
-            if (!inBeforeBlock) {
-                const m = trimmed.match(/#begin\((.*?)\)/)?.[1]
-                if (m) {
-                    if (typeof beforeTag !== "undefined" && beforeTag !== m) {
-                        error(`出现了多个活跃的条件编译标签：${beforeTag} 和 ${m}。位于第 ${i + 1} 行`);
-                    }
-                    beforeTag = m;
-                    inBeforeBlock = true;
-                } else {
-                    result.push(lines[i]);
-                }
-            } else {
-                const m = trimmed.match(/#end\((!?.*?)\)/)?.[1]
-                if (m) {
-                    if (m === beforeTag) {
-                        inBeforeBlock = false;
-                        if (tag === beforeTag) {
-                            result.push(`\n${buf.join('\n')}\n`)
-                        }
-                        buf = [];
-                    } else {
-                        error(`出现了多个活跃的条件编译标签：${beforeTag} 和 ${m}。位于第 ${i + 1} 行`)
-                    }
-                } else {
-                    buf.push(lines[i]);
-                }
-            }
-            i++;
-            continue;
-        }
-
-        if (inBeforeBlock) {
-            buf.push(lines[i]);
-            i++;
-            continue;
-        }
-
-
-
-        // 普通行，保留
-        result.push(lines[i]);
-        i++;
-    }
-    source = result.join('\n');
-    
-    const regex = new RegExp(`(?<=\n|^) *\\/\\*\\s*#only\\(([A-za-z]+)\\)\\s*\\{([\\s\\S]*?)\\}\\s*\\*\\/ *(?=\n)`, 'g');
-    source = source.replace(regex, (match, tagHere, innerContent) => {
-        let trimmed;
-        if (!(trimmed = innerContent.match(/^ *\n([\s\S]*?)\n *$/)?.[1])) {
-            error("#only块不宜写作行内形式。块内内容：" + innerContent);
-        }
-        // 返回注释内的内容
-        return tagHere !== tag ? "\n" : trimmed;
-    });
-    const tryFind = source.indexOf(`#only(${tag})`);
-    if (tryFind !== -1) {
-        error(`仍有未处理干净的#only(${tag})块：${source.substring(tryFind, tryFind + 50)}`)
-    }
-    return source;
+/** 规范化后的 tag 串：`a,b`（无空格） */
+export function formatTags(tags: string[]): string {
+    return tags.join(",");
 }
 
-function unifyEOL(s: string) {
-    return s.replaceAll("\r\n", "\n").replace("\r", "\n");
+/** 两个 tag 集合有没有交集 */
+export function intersects(a: string[], b: string[]): boolean {
+    return a.some((tag) => b.includes(tag));
+}
+
+/**
+ * 把源码切成「普通行 + 块」
+ *
+ * 标记行本身不进 `content`，重建时按当前激活状态重新生成 —— 这是幂等的前提。
+ */
+export function parse(source: string): Block[] {
+    const lines = source.replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n");
+    const blocks: Block[] = [];
+    let lead: string[] = [];
+    let index = 0;
+
+    while (index < lines.length) {
+        const line = lines[index]!;
+        const begin = BEGIN.exec(line);
+        const open = begin ? null : ONLY_OPEN.exec(line);
+
+        if (!begin && !open) {
+            lead.push(line);
+            index++;
+            continue;
+        }
+
+        const tags = parseTags((begin ?? open)![1] ?? "");
+
+        if (tags.length === 0) fail("条件编译标记里没有 tag", index + 1);
+
+        const content: string[] = [];
+        const close = begin ? END : ONLY_CLOSE;
+        const closeTag = begin ? tags : null;
+
+        index++;
+
+        let closed = false;
+
+        while (index < lines.length) {
+            const current = lines[index]!;
+
+            if (close.test(current)) {
+                // `#end(...)` 里写什么都无所谓（老文件里会留着 `#end(default)`，
+                // 而开头可能已经改成 `#begin(default,simulator)`）。重建时统一写成 `#end`
+                closed = true;
+                index++;
+                break;
+            }
+
+            content.push(current);
+            index++;
+        }
+
+        if (!closed) fail(`条件编译块没有闭合：#begin(${formatTags(tags)})`, index);
+
+        blocks.push({ tags, content, lead });
+        lead = [];
+    }
+
+    // 收尾：最后一段普通行也要挂住（挂在 tags 为空的伪块上）
+    if (lead.length > 0 || blocks.length === 0) blocks.push({ tags: [], content: [], lead });
+
+    return blocks;
+}
+
+/**
+ * 重建源码
+ *
+ * @param active 判断某个块的 tag 集合当前是否激活
+ * @param drop   休眠块要不要整个丢掉（`compile` 用）；否则写成块注释
+ */
+export function render(
+    blocks: Block[],
+    active: (tags: string[]) => boolean,
+    drop = false,
+): string {
+    const out: string[] = [];
+
+    for (const block of blocks) {
+        out.push(...block.lead);
+
+        if (block.tags.length === 0) continue;
+
+        if (active(block.tags)) {
+            // compile 时连标记一起丢掉，产物里只剩内容
+            if (drop) out.push(...block.content);
+            else out.push(`// #begin(${formatTags(block.tags)})`, ...block.content, "// #end");
+
+            continue;
+        }
+
+        if (drop) {
+            // 丢掉也要占一行，行号别整个错位
+            out.push("");
+
+            continue;
+        }
+
+        out.push(`/* #only(${formatTags(block.tags)}) {`, ...block.content, "} */");
+    }
+
+    return out.join("\n");
+}
+
+/** 就地切换：把 `source` 改成「按 tags 激活」的样子，返回值是否真的变了 */
+export function switchTo(source: string, tags: string[]): { source: string; changed: boolean } {
+    const next = render(parse(source), (blockTags) => intersects(blockTags, tags));
+
+    return { source: next, changed: next !== source };
+}
+
+/** 输出一份只有激活内容的副本 */
+export function compile(source: string, tags: string[]): string {
+    return render(
+        parse(source),
+        (blockTags) => intersects(blockTags, tags),
+        true,
+    );
+}
+
+/** 读文件时统一 EOL，免得 CRLF 混进来让幂等失败 */
+function read(path: string): string {
+    return readFileSync(path, "utf-8").replaceAll("\r\n", "\n").replaceAll("\r", "\n");
 }
 
 if (import.meta.main) {
-    const args = process.argv.slice(2);
-    if (args.length === 0) {
-        console.log(`Usage: bun condcomp switch <tag> <inputFileA> ...`);
-        console.log("       bun condcomp compile <tag> <inputFileA>:<outputFileA> ...")
+    const [command, tagArg, ...rest] = process.argv.slice(2);
+
+    if (!command || !tagArg) {
+        console.log("用法：");
+        console.log("  bun condcomp switch <tag[,tag...]> <file...>");
+        console.log("  bun condcomp compile <tag[,tag...]> <in>:<out> ...");
+        console.log("");
+        console.log("例：");
+        console.log("  bun build/condcomp.ts switch simulator player.ts index.ts");
+        console.log("  bun build/condcomp.ts switch default player.ts index.ts");
+        process.exit(1);
     }
-    if (args[0] === "switch") {
-        const tag = args[1];
-        const inputFiles = args.slice(2);
-        if (inputFiles.length === 0) {
-            error("请至少指定一个输入文件");
-        }
-        const processed = [];
-        for (const file of inputFiles) {
-            const source = unifyEOL(readFileSync(file, 'utf-8'));
-            const result = switchTo(source, tag);
-            processed.push(result);
-        }
-        for (const idx in processed) {
-            writeFileSync(inputFiles[idx], processed[idx].replaceAll("\n", EOL), 'utf-8');
-        }
-    } else if (args[0] === "compile") {
-        const tag = args[1];
-        const filePairs = args.slice(2).map(s => {
-            const pair = s.split(':');
-            if (pair.length !== 2) {
-                error(`输入文件 ${s} 格式错误，请使用 <inputFileA>:<outputFileA> 的格式`);
+
+    const tags = parseTags(tagArg);
+
+    if (tags.length === 0) fail("没有有效的 tag");
+
+    if (command === "switch") {
+        if (rest.length === 0) fail("至少给一个文件");
+
+        for (const file of rest) {
+            const source = read(file);
+            const result = switchTo(source, tags);
+
+            if (!result.changed) {
+                console.log(`${file}：已经是 ${formatTags(tags)}，没动`);
+
+                continue;
             }
-            return pair
-        });
-        if (filePairs.length === 0) {
-            error("请至少指定一个输入文件");
+
+            writeFileSync(file, result.source.replaceAll("\n", EOL), "utf-8");
+            console.log(`${file}：已切换到 ${formatTags(tags)}`);
         }
-        const processed = [];
-        for (const [file, _] of filePairs) {
-            const source = unifyEOL(readFileSync(file, 'utf-8'));
-            const result = compile(source, tag);
-            processed.push(result);
+    } else if (command === "compile") {
+        if (rest.length === 0) fail("至少给一组 <in>:<out>");
+
+        for (const pair of rest) {
+            const split = pair.lastIndexOf(":");
+
+            if (split < 0) fail(`输入 ${pair} 格式不对，应为 <in>:<out>`);
+
+            const input = pair.slice(0, split);
+            const output = pair.slice(split + 1);
+
+            writeFileSync(output, compile(read(input), tags).replaceAll("\n", EOL), "utf-8");
+            console.log(`${input} → ${output}（${formatTags(tags)}）`);
         }
-        for (const idx in processed) {
-            writeFileSync(filePairs[idx][1], processed[idx].replaceAll("\n", EOL), 'utf-8');
-        }
+    } else {
+        fail(`不认识的命令：${command}`);
     }
 }
-

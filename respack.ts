@@ -4,18 +4,18 @@ import YAML from "yaml";
 import { type PhiraRespackConfig, type PhiraRespackConfigExtended } from "./respack-phira";
 import { hex2rgb, NoteType } from "kipphi";
 import { Tinter } from "./tinter";
-// #begin(default)
+// #begin(default,simulator)
 import type { LayerContext2D } from "./context";
-// #end(default)
+// #end
 
-// #begin(default)
+// #begin(default,simulator)
 const __IS_BROWSER = true;
 type ProcessedTexture = ImageBitmap | OffscreenCanvas;
 type FileBearer = Blob;
 type Cropped = ImageBitmap;
 type CanvasDrawSource = ImageBitmap | OffscreenCanvas;
 const toText = (blob: Blob) => blob.text();
-// #end(default)
+// #end
 
 type HEX = number;
 
@@ -23,9 +23,9 @@ type HEX = number;
  * 画音符 / 打击特效用的上下文。
  * 浏览器端可能是 GPU 图层（LayerContext2D），Node 端是 skia-canvas 的 2D 上下文。
  */
-// #begin(default)
+// #begin(default,simulator)
 type NoteDrawContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | LayerContext2D;
-// #end(default)
+// #end
 /* #only(render) {
 type NoteDrawContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 } */
@@ -225,14 +225,14 @@ export class Respack {
         pack.spawnNoteDrawer();
         return pack;
     }
-// #begin(default)
+// #begin(default,simulator)
     static async loadImage(blob: Blob) {
         if (!blob) {
             throw new Error("Blob is null or undefined");
         }
         return await createImageBitmap(blob);
     }
-// #end(default)
+// #end
 /* #only(render) {
     static async loadImage(buffer: Buffer) {
         if (!buffer) {
