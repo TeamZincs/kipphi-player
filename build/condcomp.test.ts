@@ -115,3 +115,61 @@ describe("parse / render", () => {
         expect(rendered).toBe(switchTo(SOURCE, ["default"]).source);
     });
 });
+
+describe("嵌套", () => {
+    const nested = [
+        "// #begin(a,b)",
+        "foo;",
+        "// #begin(a)",
+        "bar;",
+        "// #end",
+        "baz;",
+        "// #end",
+        "",
+    ].join("\n");
+
+    // 平铺等价写法：把外层拆成两段，内层夹在中间
+    const flat = [
+        "// #begin(a,b)",
+        "foo;",
+        "// #end",
+        "// #begin(a)",
+        "bar;",
+        "// #end",
+        "// #begin(a,b)",
+        "baz;",
+        "// #end",
+        "",
+    ].join("\n");
+
+    it("直接拒绝", () => {
+        expect(() => parse(nested)).toThrow(/不支持嵌套/);
+    });
+
+    it("switch 也走同一条拒绝路径", () => {
+        expect(() => switchTo(nested, ["a"])).toThrow(/不支持嵌套/);
+    });
+
+    it("平铺写法等价：a 下三段都在", () => {
+        const output = compile(flat, ["a"]);
+
+        expect(output).toContain("foo;");
+        expect(output).toContain("bar;");
+        expect(output).toContain("baz;");
+    });
+
+    it("平铺写法等价：b 下没有 a 专属的那段", () => {
+        const output = compile(flat, ["b"]);
+
+        expect(output).toContain("foo;");
+        expect(output).not.toContain("bar;");
+        expect(output).toContain("baz;");
+    });
+
+    it("平铺写法的 switch 依然幂等", () => {
+        const once = switchTo(flat, ["a"]).source;
+
+        expect(switchTo(once, ["a"]).changed).toBe(false);
+        expect(switchTo(switchTo(once, ["b"]).source, ["a"]).source).toBe(once);
+    });
+});

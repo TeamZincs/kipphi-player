@@ -19,6 +19,23 @@ import { EOL } from "node:os";
  *
  * **语义**：一个块参与构建，当且仅当它的 tag 集合与目标 tag 集合**有交集**。
  *
+ * **不支持嵌套**（会直接报错）。任何嵌套都有等价的平铺写法：
+ *
+ * ```
+ * // #begin(a,b)          →    // #begin(a,b)
+ * foo                        foo
+ * // #begin(a)                // #end
+ * bar                        // #begin(a)
+ * // #end                     bar
+ * baz                        // #end
+ * // #end                     // #begin(a,b)
+ *                            baz
+ *                            // #end
+ * ```
+ *
+ * 表达能力完全一样（`b` 是 `a` 的超集时），可读性反而更好 —— 块的第一层就看得见
+ * 每段代码属于谁，不用在脑子里维护“我还欠几个 #end”。
+ *
  * 两个命令：
  *
  * - `switch <tags>`：把源码**就地**改成「按 tags 激活」的样子（改完就能直接 `bun build`）
@@ -45,9 +62,13 @@ const ONLY_OPEN = /^\s*\/\*\s*#only\(([^)]*)\)\s*\{\s*$/;
 /** 休眠块的结尾：`} *\/` */
 const ONLY_CLOSE = /^\s*\}\s*\*\/\s*$/;
 
+/** 条件编译的用法错误（标记不配对、嵌套、tag 为空……） */
+export class CondcompError extends Error {
+    name = "CondcompError";
+}
+
 function fail(message: string, line?: number): never {
-    console.error(line === undefined ? message : `${message}（第 ${line} 行）`);
-    process.exit(1);
+    throw new CondcompError(line === undefined ? message : `${message}（第 ${line} 行）`);
 }
 
 /** `default, simulator` → `["default","simulator"]`，去空去重保序 */
@@ -113,6 +134,16 @@ export function parse(source: string): Block[] {
                 closed = true;
                 index++;
                 break;
+            }
+
+            // 不支持嵌套：内层的 `#begin` / `#only` 一律拒绝。
+            // 平铺写法表达能力一样，可读性还更好，见文件头的例子
+            if (BEGIN.test(current) || ONLY_OPEN.test(current)) {
+                fail(
+                    "条件编译块不支持嵌套：请拆成平铺写法"
+                    + `（内层块上面那半段用 #end 收掉，下面那半段重新开一个同 tag 的 #begin）`,
+                    index + 1,
+                );
             }
 
             content.push(current);
@@ -190,6 +221,12 @@ export function compile(source: string, tags: string[]): string {
 function read(path: string): string {
     return readFileSync(path, "utf-8").replaceAll("\r\n", "\n").replaceAll("\r", "\n");
 }
+
+// 用法错误（`fail` 抛出来的）只打一行，别甩调用栈
+process.on("uncaughtException", (error) => {
+    console.error(error instanceof CondcompError ? error.message : error);
+    process.exit(1);
+});
 
 if (import.meta.main) {
     const [command, tagArg, ...rest] = process.argv.slice(2);
