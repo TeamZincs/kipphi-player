@@ -8,3 +8,7 @@ export * from "./player";
 export * from "./respack";
 export * from "./video";
 export * from "./recorder";
+
+/* #only(simulator) {
+export * from "./simulator";
+} */

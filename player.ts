@@ -794,6 +794,11 @@ export class Player extends EventTarget {
     offlineTime: number | null = null;
 // #end(default)
     playing: boolean;
+
+    /* #only(simulator) {
+    // 模拟器把判定结果回灌给播放器（打击特效 / 音效）用；不带模拟器时这个字段不存在
+    simulatorJudge: ((result: unknown) => void) | null = null;
+    } */
     background: ImageBitmap;
     blurredBackground: ProcessedTexture;
     noteSize: number;
