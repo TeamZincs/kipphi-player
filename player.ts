@@ -2553,10 +2553,6 @@ export class Player extends EventTarget {
         this.lastUnplayedNNNode = node;
     }
     renderHitEffects(matrix: Matrix33, tree: NNList, startBeats: number, endBeats: number, timeCalculator: TimeCalculator) {
-        /* #only(simulator) {
-        // 可玩模式：打击特效由 playDrawHits 按判定结果画，不再走 autoplay 的「过了就算命中」
-        return;
-        } */
         let noteNode = tree.getNodeAt(startBeats, true);
         const { respack, renderingTime, hitEffectNoFollows } = this;
         const hitContext = this.layers[HIT_EFFECT_LAYER][1];
@@ -2598,10 +2594,6 @@ export class Player extends EventTarget {
      * @returns 
      */
     renderHoldHitEffects(matrix: Matrix33, tree: HNList, beats: number, startBeats: number, endBeats: number, timeCalculator: TimeCalculator) {
-        /* #only(simulator) {
-        // 可玩模式：打击特效由 playDrawHits 按判定结果画，不再走 autoplay 的「过了就算命中」
-        return;
-        } */
         const start = tree.getNodeAt(startBeats, true);
         const { respack, renderingTime, hitEffectNoFollows } = this;
         const hitContext = this.layers[HIT_EFFECT_LAYER][1];
