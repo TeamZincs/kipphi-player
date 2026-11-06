@@ -12,7 +12,15 @@
      * 先跑一次 `bun run build:simulator` 生成 `simulator/`（产物入库，正常不用重复跑）。
      */
     import { getSession, type DemoSession } from "../../session";
-    import { Player } from "../../../../simulator/index";
+    import { Images, Player } from "../../../../simulator/index";
+
+    /*
+     * `image.ts` 带条件编译标记，所以 simulator 构建里它是**另一份模块实例**：
+     * session 那边 `Images.loadAndOptimize()` 填的是 `../image` 的 Images，
+     * 而 simulator 的 Player 读的是 `simulator/image` 的 —— 不重新加载一次，
+     * 里面就是空的（表现为 `imageSize` 读 undefined 的 `displayWidth`）。
+     */
+    const asset = (path: string) => `${import.meta.env.BASE_URL}${path}`;
 
     let status = $state("选一个谱面压缩包");
     let canvasEl: HTMLCanvasElement | null = null;
@@ -37,6 +45,12 @@
             const target = canvasEl;
 
             if (!target) return;
+
+            // simulator 那份 Images（见文件头注释）
+            await Images.loadAndOptimize({
+                anchor: asset("Anchor.png"),
+                below: asset("Below.png"),
+            });
 
             // 和 `session.play()` 一样的建法，只是 Player 来自可玩构建
             player = await Player.create(
