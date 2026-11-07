@@ -318,6 +318,12 @@ function playPick(state: PlayState, nowMs: number, touch: PlayTouch): PlayTarget
         if (state.settled.has(target)) continue;
         if (nowMs - target.timeMs > state.goodMs) continue;
 
+        // 这个触点已经判掉过 tap / hold：那两类不再判。
+        // drag / flick 与它们**平行**，同一个触点照样能判
+        if (touch.consumed && (target.kind === "tap" || target.kind === "hold")) {
+            continue;
+        }
+
         // 垂直判定：只比触点离音符轴线的横向距离，超出带宽就当没点中
         const distance = playNoteDistance(target, touch);
 
@@ -359,9 +365,6 @@ export function playTick(player: Player): void {
 
     // 1. 触点能判的先判
     for (const touch of state.touches.values()) {
-        // 这个触点已经判掉一个了（tap / hold 头 / flick），抬起来之前不再判
-        if (touch.consumed) continue;
-
         const target = playPick(state, nowMs, touch);
 
         if (!target || !playCanJudge(target, nowMs, touch)) continue;
