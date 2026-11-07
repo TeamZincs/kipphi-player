@@ -2557,7 +2557,12 @@ export class Player extends EventTarget {
 
         }
 
+        // 自动播放的打击音只留在 autoplay 构建里：
+        // 可玩构建由判定驱动（playTick 里按判定结果 playNoteSound），
+        // 否则同一个音符会被 renderLine 和判定各响一次
+        // #begin(default)
         this.playSounds();
+        // #end
     }
     lastUnplayedNNNode: NNNode | NNNodeLike<NodeType.TAIL>;
     /**
