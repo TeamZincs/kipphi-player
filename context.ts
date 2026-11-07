@@ -1600,6 +1600,66 @@ interface LayerState {
 /** `drawRoundedImage` 的离屏缓存：同一张源图 + 同一尺寸只裁一次 */
 const roundedCache = new WeakMap<CanvasImageSource, Map<string, HTMLCanvasElement>>();
 
+/** `getRoundedBottomShadow` 的缓存（尺寸是稳定的，一次就够） */
+const shadowCache = new Map<string, HTMLCanvasElement>();
+
+/**
+ * 底部向内阴影：圆角矩形里越靠下越黑
+ *
+ * 用真 2D 画布的 `createLinearGradient` 生成一次再缓存。
+ * 之前用「一叠半透明矩形」近似，会有明显条纹，而且圆角处盖不到。
+ */
+export function getRoundedBottomShadow(
+    width: number,
+    height: number,
+    radius: number,
+    coverRatio = 0.3,
+    strength = 0.6,
+): HTMLCanvasElement | null {
+    const canvasW = Math.max(1, Math.round(width));
+    const canvasH = Math.max(1, Math.round(height));
+    const key = `${canvasW}x${canvasH}x${Math.round(radius)}x${coverRatio}x${strength}`;
+    const cached = shadowCache.get(key);
+
+    if (cached) return cached;
+
+    const canvas = document.createElement("canvas");
+
+    canvas.width = canvasW;
+    canvas.height = canvasH;
+
+    const ctx = canvas.getContext("2d");
+
+    if (!ctx) return null;
+
+    // 先裁成圆角矩形，这样阴影在圆角处也是服的
+    const r = Math.max(0, Math.min(radius, canvasW / 2, canvasH / 2));
+
+    ctx.beginPath();
+    ctx.moveTo(r, 0);
+    ctx.lineTo(canvasW - r, 0);
+    ctx.quadraticCurveTo(canvasW, 0, canvasW, r);
+    ctx.lineTo(canvasW, canvasH - r);
+    ctx.quadraticCurveTo(canvasW, canvasH, canvasW - r, canvasH);
+    ctx.lineTo(r, canvasH);
+    ctx.quadraticCurveTo(0, canvasH, 0, canvasH - r);
+    ctx.lineTo(0, r);
+    ctx.quadraticCurveTo(0, 0, r, 0);
+    ctx.closePath();
+    ctx.clip();
+
+    const gradient = ctx.createLinearGradient(0, canvasH * (1 - coverRatio), 0, canvasH);
+
+    gradient.addColorStop(0, "rgba(0, 0, 0, 0)");
+    gradient.addColorStop(1, `rgba(0, 0, 0, ${strength})`);
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, canvasW, canvasH);
+
+    shadowCache.set(key, canvas);
+
+    return canvas;
+}
+
 /**
  * 把一张图按圆角矩形裁切后画到上下文上
  *

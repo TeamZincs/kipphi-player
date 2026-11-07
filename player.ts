@@ -637,7 +637,7 @@ import { Canvas, type CanvasRenderingContext2D, type Image, type ImageData } fro
 import { AudioProcessor } from "./audioProcessor";
 } */
 // #begin(default,simulator)
-import { AnyGPUContext2D, drawRoundedImage, type EffectRequest, type EffectShader, type EffectUniforms, type LayerContext2D } from "./context";
+import { AnyGPUContext2D, drawRoundedImage, getRoundedBottomShadow, type EffectRequest, type EffectShader, type EffectUniforms, type LayerContext2D } from "./context";
 // #end
 
 /**
@@ -2072,23 +2072,11 @@ export class Player extends EventTarget {
         }
 
         // 曲绘下沿的向内阴影：保证压在上面的曲名 / 难度看得清
-        // （LayerContext2D 没有 createLinearGradient，用一叠薄矩形近似渐变）
+        // （离屏画布 + 线性渐变 + 圆角裁切，一次生成后缓存）
         {
-            const slices = 12;
-            const shadowHeight = artH * 0.3;
-            const inset = cornerRadius * 0.5;
+            const shadow = getRoundedBottomShadow(artW, artH, cornerRadius);
 
-            for (let i = 0; i < slices; i++) {
-                const ratio = (i + 1) / slices;
-
-                hud.fillStyle = `rgba(0, 0, 0, ${(0.55 * ratio * ratio).toFixed(3)})`;
-                hud.fillRect(
-                    artX + inset,
-                    artY + artH - shadowHeight + shadowHeight * (i / slices),
-                    artW - inset * 2,
-                    shadowHeight / slices + 0.6,
-                );
-            }
+            if (shadow) hud.drawImage(shadow, artX, artY, artW, artH);
         }
 
         // 曲名（左下）、难度（右下）
@@ -2126,14 +2114,16 @@ export class Player extends EventTarget {
             artY + artH * 0.12,
         );
 
-        // Max Combo：数字居中，标签在数字下面；准确度靠右
+        // Max Combo：靠左，数字在上、标签在下；准确度靠右
         const comboY = artY + artH * 0.44;
+        const comboX = panelX + panelW * 0.08;
 
+        hud.textAlign = "left";
         hud.font = `${Math.round(h * 0.05)}px phigros`;
-        hud.fillText(String(resultMaxCombo), panelX + panelW / 2, comboY);
+        hud.fillText(String(resultMaxCombo), comboX, comboY);
 
         hud.font = `${Math.round(h * 0.022)}px phigros`;
-        hud.fillText("Max Combo", panelX + panelW / 2, comboY + h * 0.055);
+        hud.fillText("Max Combo", comboX, comboY + h * 0.055);
 
         hud.textAlign = "right";
         hud.font = `${Math.round(h * 0.03)}px phigros`;
@@ -2151,7 +2141,7 @@ export class Player extends EventTarget {
             ["Miss", resultMiss],
         ];
         const cell = panelW / judges.length;
-        const judgeY = artY + artH * 0.62;
+        const judgeY = artY + artH * 0.72;
 
         judges.forEach(([label, value], index) => {
             const cx = panelX + cell * (index + 0.5);
