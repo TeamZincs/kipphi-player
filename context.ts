@@ -1597,6 +1597,78 @@ interface LayerState {
  * 一个图层。所有绘制先被记录成实例，z 默认等于图层创建时给的 z，
  * 也可以随时通过 `ctx.z = ...` 改成别的 z（改完之后的绘制才生效）。
  */
+/** `drawRoundedImage` 的离屏缓存：同一张源图 + 同一尺寸只裁一次 */
+const roundedCache = new WeakMap<CanvasImageSource, Map<string, HTMLCanvasElement>>();
+
+/**
+ * 把一张图按圆角矩形裁切后画到上下文上
+ *
+ * 为什么不用 `clip()`：`LayerContext2D` 是把路径三角化之后批量提交的，
+ * 后端没有 stencil，clip 不是「加个方法」就能实现的。这里先用一块离屏 2D 画布
+ * 把圆角裁好（裁剪只做一次，结果缓存），再整体贴过去 ——
+ * GPU 和 Canvas2D 都接受 canvas 作为绘制源，两边效果一致。
+ */
+export function drawRoundedImage(
+    context: { drawImage: (...args: any[]) => void },
+    source: CanvasImageSource,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+    radius: number,
+): void {
+    const width = Math.max(1, Math.round(dw));
+    const height = Math.max(1, Math.round(dh));
+    const key = `${width}x${height}x${Math.round(sx)},${Math.round(sy)},${Math.round(sw)},${Math.round(sh)}x${Math.round(radius)}`;
+
+    let perSource = roundedCache.get(source);
+
+    if (!perSource) {
+        perSource = new Map();
+        roundedCache.set(source, perSource);
+    }
+
+    let canvas = perSource.get(key);
+
+    if (!canvas) {
+        canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+
+        const ctx = canvas.getContext("2d");
+
+        if (!ctx) {
+            context.drawImage(source, sx, sy, sw, sh, dx, dy, dw, dh);
+
+            return;
+        }
+
+        const r = Math.max(0, Math.min(radius, width / 2, height / 2));
+
+        ctx.beginPath();
+        ctx.moveTo(r, 0);
+        ctx.lineTo(width - r, 0);
+        ctx.quadraticCurveTo(width, 0, width, r);
+        ctx.lineTo(width, height - r);
+        ctx.quadraticCurveTo(width, height, width - r, height);
+        ctx.lineTo(r, height);
+        ctx.quadraticCurveTo(0, height, 0, height - r);
+        ctx.lineTo(0, r);
+        ctx.quadraticCurveTo(0, 0, r, 0);
+        ctx.closePath();
+        ctx.clip();
+        ctx.drawImage(source, sx, sy, sw, sh, 0, 0, width, height);
+
+        perSource.set(key, canvas);
+    }
+
+    context.drawImage(canvas, dx, dy, dw, dh);
+}
+
 export class LayerContext2D {
     /** @internal */
     readonly buffer = new InstanceBuffer();

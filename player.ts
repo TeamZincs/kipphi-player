@@ -637,7 +637,7 @@ import { Canvas, type CanvasRenderingContext2D, type Image, type ImageData } fro
 import { AudioProcessor } from "./audioProcessor";
 } */
 // #begin(default,simulator)
-import { AnyGPUContext2D, type EffectRequest, type EffectShader, type EffectUniforms, type LayerContext2D } from "./context";
+import { AnyGPUContext2D, drawRoundedImage, type EffectRequest, type EffectShader, type EffectUniforms, type LayerContext2D } from "./context";
 // #end
 
 /**
@@ -2016,17 +2016,20 @@ export class Player extends EventTarget {
         const resultScore = 0;
         // #end
 
-        // 曲绘：3:2，高 70%，偏左；平行四边形（横边水平，另一对边 60°，左上往右下）
-        const artH = h * 0.7;
-        const artW = artH * 1.5;
+        // 曲绘：3:2、高 55% 画布、偏左；圆角矩形
         const marginX = w * 0.06;
+        const gap = w * 0.03;
+        let artW = h * 0.55 * 1.5;
+        // 右侧面板至少留 30% 宽度；画布太窄时按宽度收缩（比例仍保持 3:2）
+        const maxArtW = w - marginX * 2 - gap - w * 0.3;
+
+        if (artW > maxArtW) artW = Math.max(maxArtW, w * 0.2);
+
+        const artH = artW / 1.5;
         const targetX = marginX;
         const artX = -artW + (targetX + artW) * t;
         const artY = (h - artH) / 2;
-
-        // 剪切量：边与水平成 60°，也就是每往下 1 像素右移 1/tan(60°)
-        const shear = 1 / Math.tan(Math.PI / 3);
-        const bottomShift = shear * artH;
+        const cornerRadius = Math.min(artW, artH) * 0.06;
 
         hud.save();
         hud.setTransform(identity);
@@ -2040,28 +2043,28 @@ export class Player extends EventTarget {
         hud.fillRect(0, 0, w, h);
         hud.globalAlpha = 1;
 
-        // 源图按 3:2 居中裁切，贴到剪切后的平行四边形里
+        // 源图按 3:2 居中裁切，圆角矩形贴过去
         if (this.background) {
             const source = this.background;
             const srcH = Math.min(source.height, source.width / 1.5);
             const srcW = srcH * 1.5;
 
-            hud.setTransform(new Matrix33(1, 0, shear, 1, artX, artY));
-            hud.drawImage(
+            drawRoundedImage(
+                hud,
                 source,
                 (source.width - srcW) / 2,
                 (source.height - srcH) / 2,
                 srcW,
                 srcH,
-                0,
-                0,
+                artX,
+                artY,
                 artW,
                 artH,
+                cornerRadius,
             );
-            hud.setTransform(identity);
         }
 
-        // 曲名（左下）、难度（右下）—— 文字不跟剪切，位置手工算
+        // 曲名（左下）、难度（右下）
         hud.fillStyle = "#fff";
         hud.textBaseline = "bottom";
         hud.font = `${Math.round(h * 0.026)}px phigros`;
@@ -2072,15 +2075,11 @@ export class Player extends EventTarget {
         hud.fillText(this.chart?.name ?? "", artX + pad, artY + artH - pad);
 
         hud.textAlign = "right";
-        hud.fillText(
-            this.chart?.level ?? "",
-            artX + bottomShift + artW - pad,
-            artY + artH - pad,
-        );
+        hud.fillText(this.chart?.level ?? "", artX + artW - pad, artY + artH - pad);
 
-        // 右侧面板：从右滑入
-        const panelX0 = artX + bottomShift + artW + w * 0.04;
-        const panelW = Math.max(w - panelX0 - marginX, w * 0.2);
+        // 右侧面板：从右滑入，宽度由剩余空间决定
+        const panelX0 = artX + artW + gap;
+        const panelW = Math.max(w - marginX - panelX0, w * 0.18);
         const panelX = panelX0 + (w - panelX0) * (1 - t);
 
         hud.fillStyle = "#0009";
