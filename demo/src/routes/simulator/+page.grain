@@ -48,10 +48,11 @@
     }
 
     async function toggleFullscreen(): Promise<void> {
+        // 全屏只放画布：请求的是 canvas 本身，上面的按钮自然就不在了
         if (document.fullscreenElement) {
             await document.exitFullscreen();
-        } else {
-            await document.documentElement.requestFullscreen();
+        } else if (canvasEl) {
+            await canvasEl.requestFullscreen();
         }
     }
 
@@ -199,5 +200,12 @@
         height: auto;
         background: #000;
         touch-action: none;
+    }
+
+    /* 全屏时铺满整个屏幕（只放了画布本身，按钮在文档流里不会跟进来） */
+    .screen:fullscreen {
+        width: 100vw;
+        height: 100vh;
+        max-width: none;
     }
 </style>

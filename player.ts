@@ -2790,8 +2790,9 @@ export class Player extends EventTarget {
         /* #only(simulator) {
         // 过了判定点还没被判掉的音符：再留 200ms 做淡出，不能一到点就不画
         const simEndBeats = TC.toBeats(note.endTime);
+        // 淡出只是视觉上的 40ms，判定窗口不受影响（Good 仍是 160ms）
         const simFading = !this.playState.judged.has(note)
-            && this.time <= this.chart.timeCalculator.toSeconds(simEndBeats) + 0.2;
+            && this.time <= this.chart.timeCalculator.toSeconds(simEndBeats) + 0.04;
         if (simEndBeats < beats && !simFading) {
             return;
         }
@@ -2857,7 +2858,7 @@ export class Player extends EventTarget {
             const simStart = this.chart.timeCalculator.toSeconds(TC.toBeats(note.startTime));
             const simPassed = this.time - simStart;
             if (simPassed > 0) {
-                context.globalAlpha *= Math.max(0, 1 - simPassed / 0.2);
+                context.globalAlpha *= Math.max(0, 1 - simPassed / 0.04);
             }
         }
         } */
