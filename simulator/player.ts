@@ -1465,14 +1465,32 @@ export class Player extends EventTarget {
      */
     showsResult = false;
 
-    /** 结算动画进度 0→1 */
-    resultProgress = 0;
+    /** UI 控件收回用时（秒） */
+    static readonly RESULT_UI_EXIT_SECONDS = 0.5;
+
+    /** 结算界面进入用时（秒）：UI 收完之后才开始 */
+    static readonly RESULT_ENTER_SECONDS = 1.2;
+
+    /** 进入结算态之后经过的真实时间（秒） */
+    resultElapsed = 0;
 
     /** 已经进入结算态 */
     resultStarted = false;
 
-    /** 上一帧的真实时间，用来推进 `resultProgress` */
+    /** 上一帧的真实时间，用来推进 `resultElapsed` */
     private resultLastRealTime = 0;
+
+    /** UI 控件收回进度 0→1 */
+    get resultUiExit(): number {
+        return easeOutCubic(Math.min(this.resultElapsed / Player.RESULT_UI_EXIT_SECONDS, 1));
+    }
+
+    /** 结算面板进入进度 0→1（等 UI 收完才开始计时） */
+    get resultEnter(): number {
+        const after = Math.max(this.resultElapsed - Player.RESULT_UI_EXIT_SECONDS, 0);
+
+        return easeOutCubic(Math.min(after / Player.RESULT_ENTER_SECONDS, 1));
+    }
 
     heightRatio: number;
 
@@ -1839,7 +1857,7 @@ export class Player extends EventTarget {
         hud.fillStyle = "#ddd";
 
         // 曲终：覆盖层跟着上下边缘飞走（上面两块往上、时间码往下）
-        const statsExit = this.resultStarted ? easeOutCubic(this.resultProgress) : 0;
+        const statsExit = this.resultStarted ? this.resultUiExit : 0;
         const topShift = -canvas.height * statsExit;
         const bottomShift = canvas.height * statsExit;
 
@@ -1900,7 +1918,7 @@ export class Player extends EventTarget {
         const canvas = this.canvas;
         const w = canvas.width;
         const h = canvas.height;
-        const t = easeOutCubic(this.resultProgress);
+        const t = this.resultEnter;
 
         const resultPerfect = this.playState.perfect;
         const resultGood = this.playState.good;
@@ -1909,72 +1927,104 @@ export class Player extends EventTarget {
         const resultScore = this.playState.score;
 
 
-        // 曲绘：3:2，高 70%，从左侧滑入到居中
+        // 曲绘：3:2，高 70%，偏左；平行四边形（横边水平，另一对边 60°，左上往右下）
         const artH = h * 0.7;
         const artW = artH * 1.5;
-        const targetX = (w - artW) / 2;
+        const marginX = w * 0.06;
+        const targetX = marginX;
         const artX = -artW + (targetX + artW) * t;
         const artY = (h - artH) / 2;
-        const radius = Math.min(artH, artW) * 0.06;
+
+        // 剪切量：边与水平成 60°，也就是每往下 1 像素右移 1/tan(60°)
+        const shear = 1 / Math.tan(Math.PI / 3);
+        const bottomShift = shear * artH;
 
         hud.save();
         hud.setTransform(identity);
         hud.globalAlpha = 1;
 
         // 画面变模糊：把模糊背景整屏再铺一层压掉清晰的谱面，再蒙一层深色
-        hud.globalAlpha = 0.85;
+        // （跟着 UI 收回一起加深）
+        hud.globalAlpha = 0.85 * this.resultUiExit;
         hud.drawImage(this.blurredBackground, 0, 0, w, h);
         hud.fillStyle = "#0006";
         hud.fillRect(0, 0, w, h);
         hud.globalAlpha = 1;
 
-        // 曲绘：源图按 3:2 居中裁切再贴过去
-        // （GPU 那套 PlayContext2D 没有 clip / roundRect，圆角只能先放着）
+        // 源图按 3:2 居中裁切，贴到剪切后的平行四边形里
         if (this.background) {
             const source = this.background;
             const srcH = Math.min(source.height, source.width / 1.5);
             const srcW = srcH * 1.5;
 
+            hud.setTransform(new Matrix33(1, 0, shear, 1, artX, artY));
             hud.drawImage(
                 source,
                 (source.width - srcW) / 2,
                 (source.height - srcH) / 2,
                 srcW,
                 srcH,
-                artX,
-                artY,
+                0,
+                0,
                 artW,
                 artH,
             );
+            hud.setTransform(identity);
         }
 
-        // 右侧信息面板：压在曲绘右半边，半透明，从右边滑进
-        const panelW = artW * 0.42;
-        const panelX = artX + artW - panelW + panelW * (1 - t);
+        // 曲名（左下）、难度（右下）—— 文字不跟剪切，位置手工算
+        hud.fillStyle = "#fff";
+        hud.textBaseline = "bottom";
+        hud.font = `${Math.round(h * 0.026)}px phigros`;
+
+        const pad = artH * 0.05;
+
+        hud.textAlign = "left";
+        hud.fillText(this.chart?.name ?? "", artX + pad, artY + artH - pad);
+
+        hud.textAlign = "right";
+        hud.fillText(
+            this.chart?.level ?? "",
+            artX + bottomShift + artW - pad,
+            artY + artH - pad,
+        );
+
+        // 右侧面板：从右滑入
+        const panelX0 = artX + bottomShift + artW + w * 0.04;
+        const panelW = Math.max(w - panelX0 - marginX, w * 0.2);
+        const panelX = panelX0 + (w - panelX0) * (1 - t);
 
         hud.fillStyle = "#0009";
         hud.fillRect(panelX, artY, panelW, artH);
 
+        // 分数：最上面、最大
         hud.fillStyle = "#fff";
-        hud.textAlign = "left";
+        hud.textAlign = "center";
         hud.textBaseline = "top";
-        hud.font = `${Math.round(h * 0.032)}px phigros`;
+        hud.font = `${Math.round(h * 0.075)}px phigros`;
+        hud.fillText(resultScore.toFixed(0), panelX + panelW / 2, artY + artH * 0.12);
 
-        const lineGap = h * 0.055;
-        const textX = panelX + panelW * 0.1;
-        let textY = artY + artH * 0.18;
-        const rows = [
-            `Perfect  ${resultPerfect}`,
-            `Good  ${resultGood}`,
-            `Miss  ${resultMiss}`,
-            `Max Combo  ${resultMaxCombo}`,
-            `Score  ${resultScore.toFixed(0)}`,
+        // Max Combo：中间
+        hud.font = `${Math.round(h * 0.035)}px phigros`;
+        hud.fillText(`Max Combo ${resultMaxCombo}`, panelX + panelW / 2, artY + artH * 0.42);
+
+        // 三种判定：横向排列，数字在上、名字在下
+        const judges: [string, number][] = [
+            ["Perfect", resultPerfect],
+            ["Good", resultGood],
+            ["Miss", resultMiss],
         ];
+        const cell = panelW / judges.length;
+        const judgeY = artY + artH * 0.62;
 
-        for (const row of rows) {
-            hud.fillText(row, textX, textY);
-            textY += lineGap;
-        }
+        judges.forEach(([label, value], index) => {
+            const cx = panelX + cell * (index + 0.5);
+
+            hud.font = `${Math.round(h * 0.045)}px phigros`;
+            hud.fillText(String(value), cx, judgeY);
+            hud.font = `${Math.round(h * 0.022)}px phigros`;
+            hud.fillText(label, cx, judgeY + h * 0.055);
+        });
 
         hud.restore();
     }
@@ -1991,14 +2041,14 @@ export class Player extends EventTarget {
         // 曲终结算：曲子放完就进结算态，进度按真实时间推进（0.8s）
         if (!this.showsResult) {
             this.resultStarted = false;
-            this.resultProgress = 0;
+            this.resultElapsed = 0;
             this.resultLastRealTime = 0;
         } else {
             const realNow = performance.now();
 
             if (!this.resultStarted && this.chart && this.time >= this.chart.duration) {
                 this.resultStarted = true;
-                this.resultProgress = 0;
+                this.resultElapsed = 0;
                 this.resultLastRealTime = realNow;
                 this.pause();
             }
@@ -2009,7 +2059,7 @@ export class Player extends EventTarget {
                     : 0;
 
                 this.resultLastRealTime = realNow;
-                this.resultProgress = Math.min(1, this.resultProgress + dt / 0.8);
+                this.resultElapsed += dt;
             }
         }
 
@@ -2152,7 +2202,7 @@ export class Player extends EventTarget {
             chartUI.save()
             const setTransformAlphaScaleColor = (lineOrNull: JudgeLine | null, fill: RGB, transform: Matrix33 = identity) => {
                 // 曲终：上半屏（transform.f < 0）往上飞、下半屏往下飞，同时淡出
-                const exit = this.resultStarted ? easeOutCubic(this.resultProgress) : 0;
+                const exit = this.resultStarted ? this.resultUiExit : 0;
                 const exitY = (transform.f < 0 ? -1 : 1) * hh * 2.4 * exit;
 
                 if (!lineOrNull) {
