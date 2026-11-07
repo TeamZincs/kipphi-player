@@ -146,9 +146,9 @@
                 <option value={9 / 16}>9:16</option>
             </select>
         </label>
-        <button onclick={toggleFullscreen}>{fullscreen ? "退出全屏" : "全屏"}</button>
-        <button onclick={start} disabled={playing}>开始</button>
-        <button onclick={stop} disabled={!playing}>停止</button>
+        <button onclick={() => { toggleFullscreen(); }}>{fullscreen ? "退出全屏" : "全屏"}</button>
+        <button onclick={() => { start(); }} disabled={playing}>开始</button>
+        <button onclick={() => { stop(); }} disabled={!playing}>停止</button>
         <a href={import.meta.env.BASE_URL} style="color: #66ccff">回自动播放</a>
     </div>
 
