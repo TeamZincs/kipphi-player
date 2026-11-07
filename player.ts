@@ -56,6 +56,8 @@ interface PlayHold {
     grade: PlayGrade;
     // 已经连续多少帧没有手按在判定带里。中间换手断一帧不算断，超过 1 帧才判 miss
     released: number;
+    // 下一次持续打击特效的时刻（谱面时间，秒）
+    nextEffectAt: number;
 }
 
 // hold 末尾的豁免时长在 constants.ts（PLAY_HOLD_TAIL）
@@ -98,6 +100,8 @@ interface PlayTouch {
     used: boolean;
     // 这个触点已经判掉一个 tap / hold 头 / flick 了，抬起来之前不再判
     consumed: boolean;
+    // 出现过多少帧。tap / hold 只在第 0 帧有机会（按下那一下）
+    frames: number;
 }
 
 export interface PlayState {
@@ -305,7 +309,12 @@ function playSettle(state: PlayState, target: PlayTarget, grade: PlayGrade): voi
 }
 
 // 找这个触点当下该判的音符头；多个候选取位置最近的
-function playPick(state: PlayState, nowMs: number, touch: PlayTouch): PlayTarget | null {
+function playPick(
+    state: PlayState,
+    nowMs: number,
+    touch: PlayTouch,
+    firstFrame: boolean,
+): PlayTarget | null {
     let best: PlayTarget | null = null;
     let bestDistance = Infinity;
 
@@ -316,9 +325,8 @@ function playPick(state: PlayState, nowMs: number, touch: PlayTouch): PlayTarget
         if (state.settled.has(target)) continue;
         if (nowMs - target.timeMs > state.goodMs) continue;
 
-        // 这个触点已经判掉过 tap / hold：那两类不再判。
-        // drag / flick 与它们**平行**，同一个触点照样能判
-        if (touch.consumed && (target.kind === "tap" || target.kind === "hold")) {
+        // tap / hold 只认触点出现的第一帧；drag / flick 与它们平行，照常判
+        if (!firstFrame && (target.kind === "tap" || target.kind === "hold")) {
             continue;
         }
 
@@ -366,7 +374,13 @@ export function playTick(player: Player): void {
 
     // 1. 触点能判的先判
     for (const touch of state.touches.values()) {
-        const target = playPick(state, nowMs, touch);
+        // tap / hold 只在触点出现的第一帧有机会：按下那一下判不到，
+        // 之后按着不放也不会再判（drag / flick 不受影响）
+        const firstFrame = touch.frames === 0;
+
+        touch.frames++;
+
+        const target = playPick(state, nowMs, touch, firstFrame);
 
         if (!target || !playCanJudge(target, nowMs, touch)) continue;
 
@@ -419,7 +433,12 @@ export function playTick(player: Player): void {
         if (target.isHold) {
             state.settled.add(target);
             state.judged.set(target.note, grade);
-            state.holding.set(target.note, { target, grade, released: 0 });
+            state.holding.set(target.note, {
+                target,
+                grade,
+                released: 0,
+                nextEffectAt: player.time + 0.1,
+            });
             playAdvance(state);
         } else {
             // 不足 0.2s 的 hold 和 tap 等效
@@ -431,10 +450,7 @@ export function playTick(player: Player): void {
             touch.used = true;
         }
 
-        // 「一次触碰只判一个」只约束 tap / hold 头。
-        // flick 的限流是「一次加速只判一个 Flick」（armed / used），
-        // drag 本来就是连续划过一串，三者互不干扰
-        if (target.kind === "tap" || target.kind === "hold") touch.consumed = true;
+        // （tap / hold 的第一帧限制在 playPick 里，按帧号过滤）
     }
 
     // 2. hold：按到 endMs - PLAY_HOLD_TAIL ms 就算完成；提前松手算 miss
@@ -459,6 +475,21 @@ export function playTick(player: Player): void {
         }
 
         hold.released = pressed ? 0 : hold.released + 1;
+
+        // 按住期间持续冒打击特效（每 0.1s 一朵），位置跟着音符头（含 yOffset）
+        if (pressed && player.time >= hold.nextEffectAt) {
+            const point = playNotePoint(player, hold.target);
+
+            state.hitEffects.push({
+                x: point.x,
+                y: point.y,
+                at: player.time,
+                size: player.hitEffectSize,
+                tint: player.respack.colorPerfect,
+            });
+
+            hold.nextEffectAt = player.time + 0.1;
+        }
 
         // 松开超过 1 帧才算真的断了
         if (hold.released > 1) {
@@ -557,6 +588,7 @@ function playPointerDown(player: Player, event: PointerEvent): void {
         armed: false,
         used: false,
         consumed: false,
+        frames: 0,
     });
 }
 
