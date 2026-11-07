@@ -2131,7 +2131,7 @@ export class Player extends EventTarget {
         );
 
         // Max Combo：靠左，数字在上、标签在下；准确度靠右
-        const comboY = artY + artH * 0.44;
+        const comboY = artY + artH * 0.36;
         const comboX = panelX + panelW * 0.08;
 
         hud.textAlign = "left";
@@ -2157,7 +2157,7 @@ export class Player extends EventTarget {
             ["Miss", resultMiss],
         ];
         const cell = panelW / judges.length;
-        const judgeY = artY + artH * 0.72;
+        const judgeY = artY + artH * 0.56;
 
         judges.forEach(([label, value], index) => {
             const cx = panelX + cell * (index + 0.5);
@@ -2169,40 +2169,48 @@ export class Player extends EventTarget {
         });
 
         /* #only(simulator) {
-        // 打击偏移直方图（8ms 一桶）：负偏移朝下、正偏移朝上
+        // 打击偏移直方图（8ms 一桶）：全部朝上，横轴在下面
         const histogram = this.playState.offsetHistogram;
         const bucketMs = 8;
         const maxBucket = Math.round(160 / bucketMs);
+        const histW = panelW * 0.92;
+        const histH = artH * 0.18;
+        const histX = panelX + panelW * 0.04;
+        const axisY = artY + artH * 0.86;
+        const barW = histW / (maxBucket * 2 + 1);
+
         let peak = 1;
 
         for (const count of histogram.values()) {
             if (count > peak) peak = count;
         }
 
-        const histW = panelW * 0.92;
-        const histH = artH * 0.16;
-        const histX = panelX + panelW * 0.04;
-        const histY = judgeY + h * 0.1;
-        const centerY = histY + histH / 2;
-        const barW = histW / (maxBucket * 2 + 1);
+        // 横轴
+        hud.fillStyle = "#fff5";
+        hud.fillRect(histX, axisY, histW, 1);
 
-        // 中轴线
-        hud.fillStyle = "#fff3";
-        hud.fillRect(histX, centerY, histW, 1);
+        // 刻度：每 40ms 一个，标在轴下面
+        hud.fillStyle = "#fff8";
+        hud.font = `${Math.round(h * 0.018)}px phigros`;
+        hud.textAlign = "center";
+        hud.textBaseline = "top";
 
+        for (let ms = -160; ms <= 160; ms += 40) {
+            const x = histX + ((ms + 160) / 320) * histW;
+
+            hud.fillRect(x, axisY, 1, h * 0.008);
+            hud.fillText(String(ms), x, axisY + h * 0.012);
+        }
+
+        // 柱子（一律朝上）
         for (const [bucket, count] of histogram) {
             if (Math.abs(bucket) > maxBucket) continue;
 
-            const barH = Math.max(1, (count / peak) * (histH / 2));
+            const barH = Math.max(1, (count / peak) * histH);
             const cx = histX + (bucket + maxBucket) * barW + barW / 2;
 
             hud.fillStyle = bucket === 0 ? "#fff" : bucket < 0 ? "#8cf" : "#fc8";
-            hud.fillRect(
-                cx - barW * 0.35,
-                bucket < 0 ? centerY : centerY - barH,
-                barW * 0.7,
-                barH,
-            );
+            hud.fillRect(cx - barW * 0.35, axisY - barH, barW * 0.7, barH);
         }
         } */
 
