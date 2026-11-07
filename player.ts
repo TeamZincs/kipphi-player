@@ -52,9 +52,10 @@ interface PlayTarget {
 // 尾巴判定的 hold：头判过了、还没结算
 interface PlayHold {
     target: PlayTarget;
-    touchId: number;
     // 头判出来的等级，尾巴结算时用它
     grade: PlayGrade;
+    // 已经连续多少帧没有手按在判定带里。中间换手断一帧不算断，超过 1 帧才判 miss
+    released: number;
 }
 
 // hold 最后这么多毫秒不要求按住
@@ -71,9 +72,11 @@ interface PlayHit {
     // 标准坐标
     x: number;
     y: number;
-    // 判定时刻（秒，渲染时间轴）
+    // 该冒出来的时刻（秒，渲染时间轴）。提前判掉的 flick / drag 会排在音符自己的时刻
     at: number;
     size: number;
+    // 染色：Good 用资源包里的 colorGood
+    tint: number;
 }
 
 interface PlayTouch {
@@ -358,13 +361,22 @@ export function playTick(player: Player): void {
             TC.toBeats(target.note.startTime),
         );
 
-        // 打击特效：只记一笔，画的时候按时间衰减
+        // 打击特效：只记一笔，画的时候按时间衰减。
+        // tap / hold 当场冒；提前判掉的 flick / drag 排到音符自己的时刻，
+        // 否则手一滑，音符还没到就炸出一朵特效
         const hitPoint = playNotePoint(target);
         state.hitEffects.push({
             x: hitPoint.x,
             y: hitPoint.y,
-            at: player.time,
+            at:
+                target.kind === "flick" || target.kind === "drag"
+                    ? target.timeMs / 1000
+                    : player.time,
             size: player.hitEffectSize,
+            tint:
+                grade === "good"
+                    ? player.respack.colorGood
+                    : player.respack.colorPerfect,
         });
 
         // hold 一律等尾巴结算（一个 hold = 一个物量、一个 combo）：
@@ -372,7 +384,7 @@ export function playTick(player: Player): void {
         if (target.isHold) {
             state.settled.add(target);
             state.judged.set(target.note, grade);
-            state.holding.set(target.note, { target, touchId: touch.id, grade });
+            state.holding.set(target.note, { target, grade, released: 0 });
             playAdvance(state);
         } else {
             // 不足 0.2s 的 hold 和 tap 等效
@@ -384,8 +396,10 @@ export function playTick(player: Player): void {
             touch.used = true;
         }
 
-        // 一次触碰只判一个音符。drag 例外 —— 拖动能连续划过一串
-        if (target.kind !== "drag") touch.consumed = true;
+        // 「一次触碰只判一个」只约束 tap / hold 头。
+        // flick 的限流是「一次加速只判一个 Flick」（armed / used），
+        // drag 本来就是连续划过一串，三者互不干扰
+        if (target.kind === "tap" || target.kind === "hold") touch.consumed = true;
     }
 
     // 2. hold：按到 endMs - 0.2s 就算完成；提前松手算 miss
@@ -399,7 +413,20 @@ export function playTick(player: Player): void {
             continue;
         }
 
-        if (!state.touches.has(hold.touchId)) {
+        // 任意触点落在判定带里就算按着：换手、断一帧都不算断
+        let pressed = false;
+        for (const touch of state.touches.values()) {
+            if (playNoteDistance(hold.target, touch) <= PLAY_BAND_HALF) {
+                pressed = true;
+
+                break;
+            }
+        }
+
+        hold.released = pressed ? 0 : hold.released + 1;
+
+        // 松开超过 1 帧才算真的断了
+        if (hold.released > 1) {
             state.holding.delete(note);
             state.judged.set(note, "miss");
             playCount(state, "miss");
@@ -438,12 +465,16 @@ function playDrawHits(player: Player): void {
     context.save();
     context.setTransform(player.baseMatrix);
     for (const hit of state.hitEffects) {
-        (player.respack.hitDrawer as any)(
+        // 排在未来（提前判掉的 flick / drag）：时间没到就先不冒
+        if (player.time < hit.at) continue;
+
+        player.respack.hitDrawer(
             context,
             hit.x,
             hit.y,
             hit.size,
             player.time - hit.at,
+            hit.tint as any,
         );
     }
     context.restore();
@@ -2719,6 +2750,14 @@ export class Player extends EventTarget {
         if (TC.toBeats(note.startTime) - note.visibleBeats > beats) {
             return;
         }
+        /* #only(simulator) {
+        // tap 判完就消失；flick / drag 提前判掉时还要画到它自己的时刻，
+        // 对应的打击特效也排在那一刻（见 playTick 里的 hitEffects）
+        if (note.type === NoteType.tap && this.playState.judged.has(note)) {
+            return;
+        }
+        } */
+
         const isJudging = TC.toBeats(note.startTime) <= beats
         if (positionY < 0 && (!endpositionY || endpositionY < 0) && cover && !isJudging) {
             return;

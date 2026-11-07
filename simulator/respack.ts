@@ -58,6 +58,8 @@ export class Respack {
     hitFxDuration: number = 0.5;
 
     colorPerfect: number = 0xe1ffec9f;
+    /** Good 判定的打击特效颜色（蓝色），来自资源包 info.yml 的 `colorGood` */
+    colorGood: number = 0xa0eeff9f;
 
     holdHlRatio: number = 1;
 
@@ -169,6 +171,7 @@ export class Respack {
         pack.holdCompact = meta.holdCompact;
         pack.hitFxFrames = meta.hitFx;
         pack.colorPerfect = meta.colorPerfect ?? 0xe1ffec9f;
+        pack.colorGood = meta.colorGood ?? 0xa0eeff9f;
         pack.hitFxDuration = meta.hitFxDuration ?? 0.5;
 
         pack.HIT_FX = await Respack.loadImage(await readFile(`hit_fx.png`));
