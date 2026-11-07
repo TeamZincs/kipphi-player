@@ -28,6 +28,37 @@
     let player: Player | null = null;
     let playing = $state(false);
     let frame = 0;
+    /** 画布宽高比（宽 / 高），16:9 = 1.777… */
+    let aspect = $state(1.5);
+    let fullscreen = $state(false);
+
+    /** 按当前宽高比重设画布尺寸，然后让 Player 重算矩阵 */
+    function applyAspect(): void {
+        const target = canvasEl;
+
+        if (!target) return;
+
+        const ratio = fullscreen
+            ? window.innerWidth / Math.max(window.innerHeight, 1)
+            : aspect;
+
+        target.width = 1350;
+        target.height = Math.max(1, Math.round(1350 / ratio));
+        player?.useNewAspect();
+    }
+
+    async function toggleFullscreen(): Promise<void> {
+        if (document.fullscreenElement) {
+            await document.exitFullscreen();
+        } else {
+            await document.documentElement.requestFullscreen();
+        }
+    }
+
+    function onFullscreenChange(): void {
+        fullscreen = Boolean(document.fullscreenElement);
+        applyAspect();
+    }
 
     /** 每帧画一次；Player 自己不管节拍，交给宿主 */
     function loop(): void {
@@ -102,6 +133,20 @@
                 if (file) load(file);
             }}
         >
+        <label>
+            比例
+            <select
+                bind:value={aspect}
+                onchange={() => applyAspect()}
+            >
+                <option value={16 / 9}>16:9</option>
+                <option value={3 / 2}>3:2</option>
+                <option value={4 / 3}>4:3</option>
+                <option value={1}>1:1</option>
+                <option value={9 / 16}>9:16</option>
+            </select>
+        </label>
+        <button onclick={toggleFullscreen}>{fullscreen ? "退出全屏" : "全屏"}</button>
         <button onclick={start} disabled={playing}>开始</button>
         <button onclick={stop} disabled={!playing}>停止</button>
         <a href={import.meta.env.BASE_URL} style="color: #66ccff">回自动播放</a>
@@ -117,6 +162,10 @@
         style="touch-action: none"
     ></canvas>
 </div>
+
+<script onmount>
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+</script>
 
 <style>
     .page {
@@ -144,9 +193,10 @@
     }
 
     .screen {
+        /* 尺寸跟着 width/height 属性走（比例由上面的下拉框决定），这里只限宽 */
         width: 100%;
         max-width: 900px;
-        aspect-ratio: 3 / 2;
+        height: auto;
         background: #000;
         touch-action: none;
     }

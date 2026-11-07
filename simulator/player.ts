@@ -2678,9 +2678,14 @@ export class Player extends EventTarget {
     renderNote(note: Note, chord: boolean, positionY: number, beats: number, cover: boolean, endpositionY?: number) {
         // console.log("hyw?");
         // console.log(note, this.beats)
-        if (TC.toBeats(note.endTime) < beats) {
+        // 过了判定点还没被判掉的音符：再留 200ms 做淡出，不能一到点就不画
+        const simEndBeats = TC.toBeats(note.endTime);
+        const simFading = !this.playState.judged.has(note)
+            && this.time <= this.chart.timeCalculator.toSeconds(simEndBeats) + 0.2;
+        if (simEndBeats < beats && !simFading) {
             return;
         }
+
         if (TC.toBeats(note.startTime) - note.visibleBeats > beats) {
             return;
         }
@@ -2721,11 +2726,21 @@ export class Player extends EventTarget {
         if (!note.above) {
             context.scale(1, -1);
         }
+        const simGrade = this.playState.judged.get(note);
         // 判 miss 的音符压暗：autoplay 里它一直是亮的，可玩模式要能看出「这个漏了」
-        if (this.playState.judged.get(note) === "miss") {
+        if (simGrade === "miss") {
             context.globalAlpha = 0.35;
         } else if (opac) {
             context.globalAlpha = note.alpha / 255;
+        }
+
+        // 没被判掉就过线的音符：200ms 内淡出到 0
+        if (!simGrade) {
+            const simStart = this.chart.timeCalculator.toSeconds(TC.toBeats(note.startTime));
+            const simPassed = this.time - simStart;
+            if (simPassed > 0) {
+                context.globalAlpha *= Math.max(0, 1 - simPassed / 0.2);
+            }
         }
 
         if (note.type === NoteType.hold) {
