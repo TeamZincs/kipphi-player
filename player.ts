@@ -2007,6 +2007,7 @@ export class Player extends EventTarget {
         const resultMiss = this.playState.miss;
         const resultMaxCombo = this.playState.maxCombo;
         const resultScore = this.playState.score;
+        const resultTotal = this.playState.targets.length;
         } */
         // #begin(default)
         const resultPerfect = 0;
@@ -2014,7 +2015,13 @@ export class Player extends EventTarget {
         const resultMiss = 0;
         const resultMaxCombo = this.currentCombo;
         const resultScore = 0;
+        const resultTotal = 0;
         // #end
+
+        // 准确度：分数里扣掉连击分（10_0000 * combo/物量），剩下的占 90_0000 的百分比
+        const resultAccuracy = resultTotal > 0
+            ? ((resultPerfect + 0.5 * resultGood) / resultTotal) * 100
+            : 0;
 
         // 曲绘：3:2、高 55% 画布、偏左；圆角矩形
         const marginX = w * 0.06;
@@ -2064,6 +2071,26 @@ export class Player extends EventTarget {
             );
         }
 
+        // 曲绘下沿的向内阴影：保证压在上面的曲名 / 难度看得清
+        // （LayerContext2D 没有 createLinearGradient，用一叠薄矩形近似渐变）
+        {
+            const slices = 12;
+            const shadowHeight = artH * 0.3;
+            const inset = cornerRadius * 0.5;
+
+            for (let i = 0; i < slices; i++) {
+                const ratio = (i + 1) / slices;
+
+                hud.fillStyle = `rgba(0, 0, 0, ${(0.55 * ratio * ratio).toFixed(3)})`;
+                hud.fillRect(
+                    artX + inset,
+                    artY + artH - shadowHeight + shadowHeight * (i / slices),
+                    artW - inset * 2,
+                    shadowHeight / slices + 0.6,
+                );
+            }
+        }
+
         // 曲名（左下）、难度（右下）
         hud.fillStyle = "#fff";
         hud.textBaseline = "bottom";
@@ -2082,19 +2109,40 @@ export class Player extends EventTarget {
         const panelW = Math.max(w - marginX - panelX0, w * 0.18);
         const panelX = panelX0 + (w - panelX0) * (1 - t);
 
+        // 面板也是圆角
         hud.fillStyle = "#0009";
-        hud.fillRect(panelX, artY, panelW, artH);
+        hud.beginPath();
+        hud.roundRect(panelX, artY, panelW, artH, cornerRadius);
+        hud.fill();
 
-        // 分数：最上面、最大
+        // 分数：最上面、最大、补齐七位
         hud.fillStyle = "#fff";
         hud.textAlign = "center";
         hud.textBaseline = "top";
         hud.font = `${Math.round(h * 0.075)}px phigros`;
-        hud.fillText(resultScore.toFixed(0), panelX + panelW / 2, artY + artH * 0.12);
+        hud.fillText(
+            resultScore.toFixed(0).padStart(7, "0"),
+            panelX + panelW / 2,
+            artY + artH * 0.12,
+        );
 
-        // Max Combo：中间
-        hud.font = `${Math.round(h * 0.035)}px phigros`;
-        hud.fillText(`Max Combo ${resultMaxCombo}`, panelX + panelW / 2, artY + artH * 0.42);
+        // Max Combo：数字居中，标签在数字下面；准确度靠右
+        const comboY = artY + artH * 0.44;
+
+        hud.font = `${Math.round(h * 0.05)}px phigros`;
+        hud.fillText(String(resultMaxCombo), panelX + panelW / 2, comboY);
+
+        hud.font = `${Math.round(h * 0.022)}px phigros`;
+        hud.fillText("Max Combo", panelX + panelW / 2, comboY + h * 0.055);
+
+        hud.textAlign = "right";
+        hud.font = `${Math.round(h * 0.03)}px phigros`;
+        hud.fillText(
+            `${resultAccuracy.toFixed(2)}%`,
+            panelX + panelW - panelW * 0.08,
+            comboY,
+        );
+        hud.textAlign = "center";
 
         // 三种判定：横向排列，数字在上、名字在下
         const judges: [string, number][] = [
