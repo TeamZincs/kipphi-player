@@ -370,7 +370,13 @@ export function playTick(player: Player): void {
         if (!target || !playCanJudge(target, nowMs, touch)) continue;
 
         const abs = Math.abs(nowMs - target.timeMs);
-        const grade: PlayGrade = abs <= state.perfectMs ? "perfect" : "good";
+        // drag / flick 没有 Good 档：只要判上了就是 Perfect
+        const grade: PlayGrade =
+            target.kind === "drag" || target.kind === "flick"
+                ? "perfect"
+                : abs <= state.perfectMs
+                    ? "perfect"
+                    : "good";
 
         // 打击音：tap / hold 当场响；flick / drag 提前判上，但声音排到它自己的时刻
         const sound: PlaySound = {
@@ -3111,8 +3117,10 @@ export class Player extends EventTarget {
             context.globalAlpha = note.alpha / 255;
         }
 
-        // 没被判掉就过线的音符：200ms 内淡出到 0
-        if (!simGrade) {
+        // 没被判掉就过线的音符：40ms 内淡出到 0。
+        // hold 例外 —— 它要到 160ms 之后被判 miss 才变半透明，
+        // 中途先淡出会变成「闪没一下又回来」
+        if (!simGrade && note.type !== NoteType.hold) {
             const simStart = this.chart.timeCalculator.toSeconds(TC.toBeats(note.startTime));
             const simPassed = this.time - simStart;
             if (simPassed > 0) {
