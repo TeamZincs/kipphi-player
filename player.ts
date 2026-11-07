@@ -89,6 +89,8 @@ interface PlayTouch {
     armed: boolean;
     // 本次加速的资格已经用掉，回落之后才会恢复
     used: boolean;
+    // 这个触点已经判掉一个 tap / hold 头 / flick 了，抬起来之前不再判
+    consumed: boolean;
 }
 
 export interface PlayState {
@@ -340,6 +342,9 @@ export function playTick(player: Player): void {
 
     // 1. 触点能判的先判
     for (const touch of state.touches.values()) {
+        // 这个触点已经判掉一个了（tap / hold 头 / flick），抬起来之前不再判
+        if (touch.consumed) continue;
+
         const target = playPick(state, nowMs, touch);
 
         if (!target || !playCanJudge(target, nowMs, touch)) continue;
@@ -378,6 +383,9 @@ export function playTick(player: Player): void {
             touch.armed = false;
             touch.used = true;
         }
+
+        // 一次触碰只判一个音符。drag 例外 —— 拖动能连续划过一串
+        if (target.kind !== "drag") touch.consumed = true;
     }
 
     // 2. hold：按到 endMs - 0.2s 就算完成；提前松手算 miss
@@ -463,6 +471,7 @@ function playPointerDown(player: Player, event: PointerEvent): void {
         lastAt: performance.now(),
         armed: false,
         used: false,
+        consumed: false,
     });
 }
 
