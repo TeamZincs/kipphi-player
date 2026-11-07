@@ -133,14 +133,12 @@ export interface PlayState {
     perfectMs: number;
     goodMs: number;
     flickSpeed: number;
-    offsetMs: number;
 }
 
 export function createPlayState(
     perfectMs = 80,
     goodMs = 160,
     flickSpeed = 2200,
-    offsetMs = 0,
 ): PlayState {
     return {
         judged: new Map(),
@@ -162,7 +160,6 @@ export function createPlayState(
         perfectMs,
         goodMs,
         flickSpeed,
-        offsetMs,
     };
 }
 
@@ -359,7 +356,10 @@ export function playTick(player: Player): void {
 
     if (!player.playing) return;
 
-    const nowMs = player.time * 1000 + state.offsetMs;
+    // `player.time` 里已经带了 `baseOffset` 和 `chart.offset`
+    // （见 get currentTime：current - chart.offset/1000 + baseOffset），
+    // 所以这里直接读，别再加一次，否则会重复偏移
+    const nowMs = player.time * 1000;
 
     // 0. 到点该响的打击音
     playFlushSounds(player);
