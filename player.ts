@@ -1777,10 +1777,56 @@ export class Player extends EventTarget {
     audioCurrentTime: number = 0;
     playbackRate: number = 1;
 } */
+    /**
+     * 时间源平滑：把低频的 `audio.currentTime` 插值成每帧都更新的连续时间
+     *
+     * 手机上 `currentTime` 常常只有 24Hz —— rAF 跑 60/120，但音符的时间戳每 40ms
+     * 才跳一次，看起来就是「帧率很高但画面一顿一顿」。这里以音频时钟为锚点，
+     * 用 `performance.now()` 补齐两次更新之间的部分；音频一跳就重新对齐，
+     * 顺带处理 seek / 暂停 / 变速。
+     *
+     * 关掉就是原来的行为（严格跟随 `currentTime`）。
+     */
+    smoothTime = true;
+
+    /** 上一次锚定的音频时钟值 */
+    private clockAudio = Number.NaN;
+    /** 锚定时对应的真实时间 */
+    private clockReal = 0;
+    /** 平滑之后的时间（秒，还没扣 chart.offset / 加 baseOffset） */
+    private clockValue = Number.NaN;
+
+    /**
+     * 每帧开头调一次，把音频时钟插值成连续时间
+     *
+     * 只在「播放中 + 音频时钟这一帧没变」时外推，其它情况一律以音频为准，
+     * 所以不会累积漂移。
+     */
+    private updateClock(): void {
+        const audio = this.audio?.currentTime ?? 0;
+        const now = performance.now();
+
+        if (!this.smoothTime || this.offlineTime !== null || !this.playing
+            || audio !== this.clockAudio) {
+            this.clockAudio = audio;
+            this.clockReal = now;
+            this.clockValue = audio;
+
+            return;
+        }
+
+        // 插值最多领先 60ms：音频停更时别越飘越远
+        this.clockValue = audio + Math.min((now - this.clockReal) / 1000, 0.06);
+    }
+
     get time(): number {
 // #begin(default,simulator)
-        // 录制时走 offlineTime，正常播放时跟随音频
-        const current = this.offlineTime ?? this.audio.currentTime ?? 0;
+        // 录制时走 offlineTime；正常播放用平滑过的时钟（没平滑过就退回音频原值）
+        const current = this.offlineTime
+            ?? (this.smoothTime && Number.isFinite(this.clockValue)
+                ? this.clockValue
+                : this.audio.currentTime ?? 0);
+
         return current - this.chart.offset / 1000 + this.baseOffset;
 // #end
 /* #only(render) {
@@ -2295,6 +2341,9 @@ export class Player extends EventTarget {
         const start = performance.now();
         this.renderedTextures = 0;
 // #end
+        // 先把音频时钟插值成连续时间，后面所有 this.time 都吃这个
+        this.updateClock();
+
         // 曲终结算：曲子放完就进结算态，进度按真实时间推进（0.8s）
         if (!this.showsResult) {
             this.resultStarted = false;
