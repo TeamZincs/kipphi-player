@@ -41,6 +41,8 @@ export class Respack {
     DRAG_HL: ImageBitmap;
 
     HIT_FX: CanvasDrawSource;
+    /** Good 判定用的打击特效（加载时就用 colorGood 预染好） */
+    HIT_FX_GOOD: CanvasDrawSource;
 
     TAP_SE?: FileBearer;
     FLICK_SE?: FileBearer;
@@ -89,12 +91,20 @@ export class Respack {
             const fx = frame % frames[0];
             const fy = Math.floor(frame / frames[0]);
             const height = width * asp;
-            if (typeof tint === "number" && tint !== 0xffffff) {
+            // Perfect / Good 有现成预染好的贴图，直接换图；
+            // 其它 tint（判定线自定义色）才走运行时染色，否则会叠两层
+            const preTinted = tint === this.colorGood
+                ? this.HIT_FX_GOOD
+                : tint === this.colorPerfect
+                    ? this.HIT_FX
+                    : null;
+            const needTint = typeof tint === "number" && tint !== 0xffffff && !preTinted;
+            if (needTint) {
                 tinter.setTint(ctx, hex2rgb(tint));
             }
-            ctx.drawImage(this.HIT_FX, fx * fw, fy * fh, fw, fh,
+            ctx.drawImage(preTinted ?? this.HIT_FX, fx * fw, fy * fh, fw, fh,
                 cx - width / 2, cy - height / 2, width, height);
-            if (tint && tint !== 0xffffff) tinter.clearTint(ctx);
+            if (needTint) tinter.clearTint(ctx);
         }
     }
     noteDrawer: (
@@ -176,6 +186,11 @@ export class Respack {
 
         pack.HIT_FX = await Respack.loadImage(await readFile(`hit_fx.png`));
         pack.HIT_FX = await Respack.tintImage(pack.HIT_FX, pack.colorPerfect);
+        // Good 版也预染：运行时再叠一层染色会发绿，且每帧都要走一遍 tinter
+        pack.HIT_FX_GOOD = await Respack.tintImage(
+            await Respack.loadImage(await readFile(`hit_fx.png`)),
+            pack.colorGood,
+        );
 
         pack.TAP = await Respack.loadImage(await readFile("click.png"));
         pack.FLICK = await Respack.loadImage(await readFile("flick.png"));
