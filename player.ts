@@ -230,18 +230,18 @@ function playBuildIndex(player: Player): void {
     state.targets.sort((a, b) => a.timeMs - b.timeMs);
 }
 
-// 音符头落在标准坐标系的哪一点：走判定线自己的矩阵，旋转过的线也跟着转
-function playNotePoint(target: PlayTarget): { x: number; y: number } {
-    const matrix = target.line.renderMatrix;
-
-    if (!matrix) {
-        return {
-            x: target.line.transformedX + target.note.positionX,
-            y: target.line.transformedY,
-        };
-    }
-
-    const point = new Coordinate(target.note.positionX, 0).mul(matrix);
+// 音符头落在标准坐标系的哪一点
+//
+// 和 autoplay 的打击特效算法保持一致：带上音符自己的 `yOffset`（有 yOffset 的音符
+// 画在判定线上方/下方若干距离，特效不能还压在判定线上），位置用
+// `calculateLineMatrix` 算 —— 它和打击特效图层的 `baseMatrix` 是同一套坐标。
+function playNotePoint(player: Player, target: PlayTarget): { x: number; y: number } {
+    const note = target.note;
+    const yo = note.yOffset * (note.above ? 1 : -1);
+    const beats = TC.toBeats(note.startTime);
+    const point = new Coordinate(note.positionX, yo).mul(
+        player.calculateLineMatrix(target.line, beats),
+    );
 
     return { x: point.x, y: point.y };
 }
@@ -394,7 +394,7 @@ export function playTick(player: Player): void {
         // 打击特效：只记一笔，画的时候按时间衰减。
         // tap / hold 当场冒；提前判掉的 flick / drag 排到音符自己的时刻，
         // 否则手一滑，音符还没到就炸出一朵特效
-        const hitPoint = playNotePoint(target);
+        const hitPoint = playNotePoint(player, target);
         state.hitEffects.push({
             x: hitPoint.x,
             y: hitPoint.y,
