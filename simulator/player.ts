@@ -53,8 +53,8 @@ interface PlayHold {
     grade: PlayGrade;
     // 已经连续多少帧没有手按在判定带里。中间换手断一帧不算断，超过 1 帧才判 miss
     released: number;
-    // 下一次持续打击特效的时刻（谱面时间，秒）
-    nextEffectAt: number;
+    // 下一次持续打击特效的拍数（每拍两个 → 半拍一个）
+    nextEffectBeats: number;
 }
 
 // hold 末尾的豁免时长在 constants.ts（PLAY_HOLD_TAIL）
@@ -234,10 +234,13 @@ function playBuildIndex(player: Player): void {
 // 和 autoplay 的打击特效算法保持一致：带上音符自己的 `yOffset`（有 yOffset 的音符
 // 画在判定线上方/下方若干距离，特效不能还压在判定线上），位置用
 // `calculateLineMatrix` 算 —— 它和打击特效图层的 `baseMatrix` 是同一套坐标。
-function playNotePoint(player: Player, target: PlayTarget): { x: number; y: number } {
+function playNotePoint(
+    player: Player,
+    target: PlayTarget,
+    beats = TC.toBeats(target.note.startTime),
+): { x: number; y: number } {
     const note = target.note;
     const yo = note.yOffset * (note.above ? 1 : -1);
-    const beats = TC.toBeats(note.startTime);
     const point = new Coordinate(note.positionX, yo).mul(
         player.calculateLineMatrix(target.line, beats),
     );
@@ -434,7 +437,7 @@ export function playTick(player: Player): void {
                 target,
                 grade,
                 released: 0,
-                nextEffectAt: player.time + 0.1,
+                nextEffectBeats: player.renderingBeats + 0.5,
             });
             playAdvance(state);
         } else {
@@ -473,9 +476,12 @@ export function playTick(player: Player): void {
 
         hold.released = pressed ? 0 : hold.released + 1;
 
-        // 按住期间持续冒打击特效（每 0.1s 一朵），位置跟着音符头（含 yOffset）
-        if (pressed && player.time >= hold.nextEffectAt) {
-            const point = playNotePoint(player, hold.target);
+        // 按住期间持续冒打击特效：每拍两个（半拍一个）
+        // 位置用**当前拍数**算 —— 判定线在动，特效要跟着线走，不是钉在起手位置
+        const holdBeats = player.renderingBeats;
+
+        if (pressed && holdBeats >= hold.nextEffectBeats) {
+            const point = playNotePoint(player, hold.target, holdBeats);
 
             state.hitEffects.push({
                 x: point.x,
@@ -485,7 +491,7 @@ export function playTick(player: Player): void {
                 tint: player.respack.colorPerfect,
             });
 
-            hold.nextEffectAt = player.time + 0.1;
+            hold.nextEffectBeats = holdBeats + 0.5;
         }
 
         // 松开超过 1 帧才算真的断了
