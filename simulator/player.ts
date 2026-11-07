@@ -25,7 +25,7 @@ import { drawLine, innerProduct, rgb, rgba } from "./util";
 import { Coordinate, identity, Matrix33 } from "./matrix";
 import { drawNthFrame, Images } from "./image";
 import { type Vector } from "./util";
-import { NOTE_HEIGHT, NOTE_WIDTH } from "./constants";
+import { NOTE_HEIGHT, NOTE_WIDTH, PLAY_HOLD_TAIL } from "./constants";
 
 // ===================== 可玩模式（判定） =====================
 // Player 本身是纯 autoplay，可玩的部分全部塞进这段条件编译块里：
@@ -55,8 +55,7 @@ interface PlayHold {
     released: number;
 }
 
-// hold 最后这么多毫秒不要求按住
-const PLAY_HOLD_TAIL = 200;
+// hold 末尾的豁免时长在 constants.ts（PLAY_HOLD_TAIL）
 
 // Phigros 是**垂直判定**：以音符所在的那条轴线为中心，一条无限长的带状区域都能判，
 // 带宽取画布宽度的 1/5（这里是半宽：1350 / 5 / 2 = 135）。
@@ -74,6 +73,14 @@ interface PlayHit {
     size: number;
     // 染色：Good 用资源包里的 colorGood
     tint: number;
+}
+
+// 排期播放的打击音：提前判掉的 flick / drag 用
+interface PlaySound {
+    // 该响的时刻（秒，渲染时间轴）
+    at: number;
+    type: NoteType;
+    beats: number;
 }
 
 interface PlayTouch {
@@ -109,6 +116,9 @@ export interface PlayState {
     // 还没消失的打击特效
     hitEffects: PlayHit[];
 
+    // 排期到点的打击音（提前判掉的 flick / drag）
+    sounds: PlaySound[];
+
     perfect: number;
     good: number;
     miss: number;
@@ -138,6 +148,7 @@ export function createPlayState(
         cursor: 0,
         builtFor: null,
         hitEffects: [],
+        sounds: [],
         perfect: 0,
         good: 0,
         miss: 0,
@@ -319,9 +330,9 @@ function playPick(state: PlayState, nowMs: number, touch: PlayTouch): PlayTarget
 }
 
 function playCanJudge(target: PlayTarget, nowMs: number, touch: PlayTouch): boolean {
-    // flick 必须先加速到阈值；drag 要等音符到点才判，没到就留到下一帧
+    // flick 必须先加速到阈值。drag 只要进了 160ms 窗口就判 ——
+    // 提前判上不影响表现：音效和特效都排到它自己的时刻（playTick 里的 sounds / hitEffects）
     if (target.kind === "flick") return touch.armed && !touch.used;
-    if (target.kind === "drag") return target.timeMs <= nowMs;
 
     return true;
 }
@@ -340,6 +351,9 @@ export function playTick(player: Player): void {
 
     const nowMs = player.time * 1000 + state.offsetMs;
 
+    // 0. 到点该响的打击音
+    playFlushSounds(player);
+
     // 1. 触点能判的先判
     for (const touch of state.touches.values()) {
         // 这个触点已经判掉一个了（tap / hold 头 / flick），抬起来之前不再判
@@ -352,11 +366,18 @@ export function playTick(player: Player): void {
         const abs = Math.abs(nowMs - target.timeMs);
         const grade: PlayGrade = abs <= state.perfectMs ? "perfect" : "good";
 
-        // 打击音跟着判定走
-        player.audioProcessor.playNoteSound(
-            target.note.type as NoteType,
-            TC.toBeats(target.note.startTime),
-        );
+        // 打击音：tap / hold 当场响；flick / drag 提前判上，但声音排到它自己的时刻
+        const sound: PlaySound = {
+            at: target.timeMs / 1000,
+            type: target.note.type as NoteType,
+            beats: TC.toBeats(target.note.startTime),
+        };
+
+        if (target.kind === "flick" || target.kind === "drag") {
+            state.sounds.push(sound);
+        } else {
+            player.audioProcessor.playNoteSound(sound.type, sound.beats);
+        }
 
         // 打击特效：只记一笔，画的时候按时间衰减。
         // tap / hold 当场冒；提前判掉的 flick / drag 排到音符自己的时刻，
@@ -442,6 +463,20 @@ export function playTick(player: Player): void {
     }
 
     playAdvance(state);
+}
+
+// 排期到点的打击音（提前判掉的 flick / drag）
+function playFlushSounds(player: Player): void {
+    const state = player.playState;
+
+    for (let i = state.sounds.length - 1; i >= 0; i--) {
+        const sound = state.sounds[i]!;
+
+        if (player.time < sound.at) continue;
+
+        player.audioProcessor.playNoteSound(sound.type, sound.beats);
+        state.sounds.splice(i, 1);
+    }
 }
 
 // 打击特效：0.3 秒内淡出，按标准坐标画在基础层上
