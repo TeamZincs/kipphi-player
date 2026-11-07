@@ -1313,6 +1313,13 @@ class ResourceSyncWatcher {
     }
 }
 
+/** 结算动画用的缓动（easeOutCubic） */
+function easeOutCubic(t: number): number {
+    const inv = 1 - Math.min(Math.max(t, 0), 1);
+
+    return 1 - inv * inv * inv;
+}
+
 export class Player extends EventTarget {
     canvas: HTMLCanvasElement;
     context: PlayContext2D;
@@ -1449,6 +1456,23 @@ export class Player extends EventTarget {
      * 录制导出想要干净画面就关掉（{@linkcode recordPlayer} 会自己关）。
      */
     showStats: number = StatsOverlay.All;
+
+    /**
+     * 曲终结算画面，**默认关**
+     *
+     * 开着时：曲子放完 → 谱面 UI（`chart.*Attach` 那 7 个）与调试覆盖层从上下边缘飞出，
+     * 曲绘裁成 3:2 圆角矩形从左移入，判定统计 / Max Combo / 分数从右移入。
+     */
+    showsResult = false;
+
+    /** 结算动画进度 0→1 */
+    resultProgress = 0;
+
+    /** 已经进入结算态 */
+    resultStarted = false;
+
+    /** 上一帧的真实时间，用来推进 `resultProgress` */
+    private resultLastRealTime = 0;
 
     heightRatio: number;
 
@@ -1814,8 +1838,17 @@ export class Player extends EventTarget {
         hud.font = "20px phigros";
         hud.fillStyle = "#ddd";
 
+        // 曲终：覆盖层跟着上下边缘飞走（上面两块往上、时间码往下）
+        const statsExit = this.resultStarted ? easeOutCubic(this.resultProgress) : 0;
+        const topShift = -canvas.height * statsExit;
+        const bottomShift = canvas.height * statsExit;
+
+        hud.globalAlpha = 1 - statsExit;
+
         // 左上第一行：帧率 + 帧时间
         if (flags & StatsOverlay.Timing) {
+            hud.setTransform(identity);
+            hud.translate(0, topShift);
             hud.textAlign = "left";
             hud.textBaseline = "top";
             hud.fillText(this.lastMeasuredFPSStr, 36, 8);
@@ -1828,6 +1861,8 @@ export class Player extends EventTarget {
             // 着色器趟数一般不会剧烈变化，这里直接用当帧的值，不做窗口平均
             const effectInfo = this.gpu ? `, ${this.lastEffectCount} shader` : "";
 
+            hud.setTransform(identity);
+            hud.translate(0, topShift);
             hud.textAlign = "right";
             hud.textBaseline = "top";
             hud.fillText(
@@ -1839,6 +1874,8 @@ export class Player extends EventTarget {
 
         // 正下方：时间码
         if (flags & StatsOverlay.Time) {
+            hud.setTransform(identity);
+            hud.translate(0, bottomShift);
             hud.textAlign = "center";
             hud.textBaseline = "bottom";
             hud.fillText(
@@ -1847,6 +1884,98 @@ export class Player extends EventTarget {
                 canvas.height - 8
             );
         }
+        hud.restore();
+    }
+
+    /**
+     * 曲终结算画面
+     *
+     * 曲绘裁成 3:2 的圆角矩形（高 70% 画布）从左侧移入；
+     * 判定统计 / Max Combo / 分数从右侧移入，压在同一个圆角矩形里（半透明）。
+     */
+    private renderResult(): void {
+        if (!this.resultStarted) return;
+
+        const hud = this.overlayContext;
+        const canvas = this.canvas;
+        const w = canvas.width;
+        const h = canvas.height;
+        const t = easeOutCubic(this.resultProgress);
+
+        const resultPerfect = this.playState.perfect;
+        const resultGood = this.playState.good;
+        const resultMiss = this.playState.miss;
+        const resultMaxCombo = this.playState.maxCombo;
+        const resultScore = this.playState.score;
+
+
+        // 曲绘：3:2，高 70%，从左侧滑入到居中
+        const artH = h * 0.7;
+        const artW = artH * 1.5;
+        const targetX = (w - artW) / 2;
+        const artX = -artW + (targetX + artW) * t;
+        const artY = (h - artH) / 2;
+        const radius = Math.min(artH, artW) * 0.06;
+
+        hud.save();
+        hud.setTransform(identity);
+        hud.globalAlpha = 1;
+
+        // 画面变模糊：把模糊背景整屏再铺一层压掉清晰的谱面，再蒙一层深色
+        hud.globalAlpha = 0.85;
+        hud.drawImage(this.blurredBackground, 0, 0, w, h);
+        hud.fillStyle = "#0006";
+        hud.fillRect(0, 0, w, h);
+        hud.globalAlpha = 1;
+
+        // 曲绘：源图按 3:2 居中裁切再贴过去
+        // （GPU 那套 PlayContext2D 没有 clip / roundRect，圆角只能先放着）
+        if (this.background) {
+            const source = this.background;
+            const srcH = Math.min(source.height, source.width / 1.5);
+            const srcW = srcH * 1.5;
+
+            hud.drawImage(
+                source,
+                (source.width - srcW) / 2,
+                (source.height - srcH) / 2,
+                srcW,
+                srcH,
+                artX,
+                artY,
+                artW,
+                artH,
+            );
+        }
+
+        // 右侧信息面板：压在曲绘右半边，半透明，从右边滑进
+        const panelW = artW * 0.42;
+        const panelX = artX + artW - panelW + panelW * (1 - t);
+
+        hud.fillStyle = "#0009";
+        hud.fillRect(panelX, artY, panelW, artH);
+
+        hud.fillStyle = "#fff";
+        hud.textAlign = "left";
+        hud.textBaseline = "top";
+        hud.font = `${Math.round(h * 0.032)}px phigros`;
+
+        const lineGap = h * 0.055;
+        const textX = panelX + panelW * 0.1;
+        let textY = artY + artH * 0.18;
+        const rows = [
+            `Perfect  ${resultPerfect}`,
+            `Good  ${resultGood}`,
+            `Miss  ${resultMiss}`,
+            `Max Combo  ${resultMaxCombo}`,
+            `Score  ${resultScore.toFixed(0)}`,
+        ];
+
+        for (const row of rows) {
+            hud.fillText(row, textX, textY);
+            textY += lineGap;
+        }
+
         hud.restore();
     }
 
@@ -1859,6 +1988,31 @@ export class Player extends EventTarget {
         this.map = new Map();
         const start = performance.now();
         this.renderedTextures = 0;
+        // 曲终结算：曲子放完就进结算态，进度按真实时间推进（0.8s）
+        if (!this.showsResult) {
+            this.resultStarted = false;
+            this.resultProgress = 0;
+            this.resultLastRealTime = 0;
+        } else {
+            const realNow = performance.now();
+
+            if (!this.resultStarted && this.chart && this.time >= this.chart.duration) {
+                this.resultStarted = true;
+                this.resultProgress = 0;
+                this.resultLastRealTime = realNow;
+                this.pause();
+            }
+
+            if (this.resultStarted) {
+                const dt = this.resultLastRealTime
+                    ? Math.min((realNow - this.resultLastRealTime) / 1000, 0.1)
+                    : 0;
+
+                this.resultLastRealTime = realNow;
+                this.resultProgress = Math.min(1, this.resultProgress + dt / 0.8);
+            }
+        }
+
         const context = this.context;
         const chart = this.chart;
         const renderingBeats = this.renderingBeats;
@@ -1997,12 +2151,18 @@ export class Player extends EventTarget {
         if (this.showsInfo) {
             chartUI.save()
             const setTransformAlphaScaleColor = (lineOrNull: JudgeLine | null, fill: RGB, transform: Matrix33 = identity) => {
+                // 曲终：上半屏（transform.f < 0）往上飞、下半屏往下飞，同时淡出
+                const exit = this.resultStarted ? easeOutCubic(this.resultProgress) : 0;
+                const exitY = (transform.f < 0 ? -1 : 1) * hh * 2.4 * exit;
+
                 if (!lineOrNull) {
-                    chartUI.setTransform(this.baseMatrix.transform(transform).translate(STANDARD_WIDTH / 2, hh));
+                    chartUI.setTransform(this.baseMatrix.transform(transform).translate(STANDARD_WIDTH / 2, hh + exitY));
+                    chartUI.globalAlpha = 1 - exit;
                 } else {
                     chartUI.setTransform(this.baseMatrix.transform(transform).transform(lineOrNull.renderMatrix).scale(lineOrNull.scaleX, lineOrNull.scaleY));
                     chartUI.scale(1, -1);
-                    chartUI.globalAlpha = lineOrNull.alpha / 255;
+                    chartUI.translate(0, exitY);
+                    chartUI.globalAlpha = (lineOrNull.alpha / 255) * (1 - exit);
                 }
                 setColor(lineOrNull, fill)
             }
@@ -2076,6 +2236,9 @@ export class Player extends EventTarget {
         }
         // 真正的覆盖层：只放帧率和时间，z 高于所有谱面图层，永远不受特效影响
         if (this.showStats) this.drawStats(performance.now() - start);
+
+        // 曲终结算（默认关，`showsResult` 打开才画）
+        if (this.showsResult) this.renderResult();
 
         // 收集到的绘制在这里一次性排序、合批、实例化绘制，然后清空图层记录
         // 特效要在 flush 前设置好：区间内的图层会先进离屏纹理再过着色器

@@ -92,6 +92,8 @@
             );
 
             player.use(prepared.adapter);
+            // 曲终结算画面（autoplay 默认关，可玩模式打开）
+            player.showsResult = true;
             await player.receive(prepared.chart);
 
             status = "点「开始」进入准备场景";
