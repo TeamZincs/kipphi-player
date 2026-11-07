@@ -1583,6 +1583,16 @@ export class Player extends EventTarget {
     /** 上一帧的真实时间，用来推进 `resultElapsed` */
     private resultLastRealTime = 0;
 
+    /* -------------------- 真实帧率诊断 -------------------- */
+    /** 上一次采样到的 `time` 值：它每变一次，音符才挪一下 */
+    private statsLastTime = Number.NaN;
+    /** 本统计窗口内 `time` 变了几次 —— 也就是「画面实际更新了几次」 */
+    private statsTimeChanges = 0;
+    /** 本窗口内相邻帧的间隔总和（毫秒） */
+    private statsIntervalSum = 0;
+    /** 上一帧的真实时间，用来算帧间隔 */
+    private statsLastFrameRealTime = 0;
+
     /** UI 控件收回进度 0→1 */
     get resultUiExit(): number {
         return easeOutCubic(Math.min(this.resultElapsed / Player.RESULT_UI_EXIT_SECONDS, 1));
@@ -1971,17 +1981,36 @@ export class Player extends EventTarget {
             this.collectedFrameTime += frameMs;
             this.longestFrameTime = Math.max(this.longestFrameTime, frameMs);
 
-            if (now - this.lastRenderingRealTime >= 1000) {
-                const average = this.collectedFrameTime / this.renderedFrames;
+            // 时间源：`time` 每变一次，音符才会挪一下。
+            // 它一秒变几次 ≈ 画面实际更新了几次（rAF 再快也没用）
+            if (this.time !== this.statsLastTime) {
+                this.statsLastTime = this.time;
+                this.statsTimeChanges++;
+            }
 
-                this.lastMeasuredFPSStr = `${(this.renderedFrames * 1000 / (now - this.lastRenderingRealTime)).toFixed(1)} fps`
-                    + ` (avg ${average.toFixed(2)}ms, max ${this.longestFrameTime.toFixed(2)}ms)`;
+            // 帧间隔：rAF 自己有没有掉帧
+            if (this.statsLastFrameRealTime > 0) {
+                this.statsIntervalSum += now - this.statsLastFrameRealTime;
+            }
+
+            this.statsLastFrameRealTime = now;
+
+            if (now - this.lastRenderingRealTime >= 1000) {
+                const elapsedMs = now - this.lastRenderingRealTime;
+                const average = this.collectedFrameTime / this.renderedFrames;
+                const averageInterval = this.statsIntervalSum / this.renderedFrames;
+
+                this.lastMeasuredFPSStr = `${(this.renderedFrames * 1000 / elapsedMs).toFixed(1)} fps`
+                    + ` (avg ${average.toFixed(2)}ms, max ${this.longestFrameTime.toFixed(2)}ms)`
+                    + ` | 时间源 ${this.statsTimeChanges}Hz, 帧间隔 ${averageInterval.toFixed(1)}ms`;
                 this.averageDrawCalls = this.drawCallsInWindow / this.renderedFrames;
                 this.lastRenderingRealTime = now;
                 this.renderedFrames = 0;
                 this.collectedFrameTime = 0;
                 this.longestFrameTime = 0;
                 this.drawCallsInWindow = 0;
+                this.statsTimeChanges = 0;
+                this.statsIntervalSum = 0;
             }
         }
 
