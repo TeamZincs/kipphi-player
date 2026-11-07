@@ -58,11 +58,8 @@ interface PlayHold {
 // hold 末尾的豁免时长在 constants.ts（PLAY_HOLD_TAIL）
 
 // Phigros 是**垂直判定**：以音符所在的那条轴线为中心，一条无限长的带状区域都能判，
-// 带宽取画布宽度的 1/5（这里是半宽：1350 / 5 / 2 = 135）。
-//
-// 不能写成 `STANDARD_WIDTH / 5 / 2` —— 那个常量在文件更下面才声明，
-// 模块级 const 在这里求值会撞上 TDZ（Cannot access before initialization）。
-const PLAY_BAND_HALF = 135;
+// 带宽取画布宽度的 1/5。
+const PLAY_BAND_HALF = 270;
 
 interface PlayHit {
     // 标准坐标
@@ -119,6 +116,9 @@ export interface PlayState {
     // 排期到点的打击音（提前判掉的 flick / drag）
     sounds: PlaySound[];
 
+    // 打击偏移直方图：桶号（8ms 一桶）→ 次数，结算时画出来
+    offsetHistogram: Map<number, number>;
+
     perfect: number;
     good: number;
     miss: number;
@@ -149,6 +149,7 @@ export function createPlayState(
         builtFor: null,
         hitEffects: [],
         sounds: [],
+        offsetHistogram: new Map(),
         perfect: 0,
         good: 0,
         miss: 0,
@@ -375,6 +376,10 @@ export function playTick(player: Player): void {
                     ? "perfect"
                     : "good";
 
+        // 打击偏移直方图：8ms 一桶（±160ms → ±20 桶）
+        const bucket = Math.round((nowMs - target.timeMs) / 8);
+        state.offsetHistogram.set(bucket, (state.offsetHistogram.get(bucket) ?? 0) + 1);
+
         // 打击音：tap / hold 当场响；flick / drag 提前判上，但声音排到它自己的时刻
         const sound: PlaySound = {
             at: target.timeMs / 1000,
@@ -429,7 +434,7 @@ export function playTick(player: Player): void {
         if (target.kind === "tap" || target.kind === "hold") touch.consumed = true;
     }
 
-    // 2. hold：按到 endMs - 0.2s 就算完成；提前松手算 miss
+    // 2. hold：按到 endMs - PLAY_HOLD_TAIL ms 就算完成；提前松手算 miss
     for (const [note, hold] of state.holding) {
         const releaseMs = hold.target.endMs - PLAY_HOLD_TAIL;
 
@@ -494,8 +499,13 @@ function playDrawHits(player: Player): void {
 
     if (state.hitEffects.length === 0) return;
 
+    // 淡出时长不是固定值，跟着资源包走（hit_fx 的帧数 × 每帧时长）
+    const effectDuration = player.respack.hitFxDuration || 0.5;
+
     for (let i = state.hitEffects.length - 1; i >= 0; i--) {
-        if (player.time - state.hitEffects[i]!.at > 0.3) state.hitEffects.splice(i, 1);
+        if (player.time - state.hitEffects[i]!.at > effectDuration) {
+            state.hitEffects.splice(i, 1);
+        }
     }
 
     if (state.hitEffects.length === 0) return;
@@ -2067,6 +2077,42 @@ export class Player extends EventTarget {
             hud.font = `${Math.round(h * 0.022)}px phigros`;
             hud.fillText(label, cx, judgeY + h * 0.055);
         });
+
+        // 打击偏移直方图（8ms 一桶）：负偏移朝下、正偏移朝上
+        const histogram = this.playState.offsetHistogram;
+        const bucketMs = 8;
+        const maxBucket = Math.round(160 / bucketMs);
+        let peak = 1;
+
+        for (const count of histogram.values()) {
+            if (count > peak) peak = count;
+        }
+
+        const histW = panelW * 0.92;
+        const histH = artH * 0.16;
+        const histX = panelX + panelW * 0.04;
+        const histY = judgeY + h * 0.1;
+        const centerY = histY + histH / 2;
+        const barW = histW / (maxBucket * 2 + 1);
+
+        // 中轴线
+        hud.fillStyle = "#fff3";
+        hud.fillRect(histX, centerY, histW, 1);
+
+        for (const [bucket, count] of histogram) {
+            if (Math.abs(bucket) > maxBucket) continue;
+
+            const barH = Math.max(1, (count / peak) * (histH / 2));
+            const cx = histX + (bucket + maxBucket) * barW + barW / 2;
+
+            hud.fillStyle = bucket === 0 ? "#fff" : bucket < 0 ? "#8cf" : "#fc8";
+            hud.fillRect(
+                cx - barW * 0.35,
+                bucket < 0 ? centerY : centerY - barH,
+                barW * 0.7,
+                barH,
+            );
+        }
 
         hud.restore();
     }
