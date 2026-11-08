@@ -591,14 +591,18 @@ export function playTick(player: Player): void {
         if (pressed && holdBeats >= hold.nextEffectBeats) {
             const point = playNotePoint(player, hold.target, holdBeats);
 
+            // 持续特效跟头一个等级：头判成 good 的 hold，后面也是 Good 色
+            const holdGood = hold.grade === "good";
+
             state.hitEffects.push({
                 x: point.x,
                 y: point.y,
                 at: player.time,
                 size: player.hitEffectSize,
-                tint: player.respack.colorPerfect,
-                // hold 只有头那一下可能是 good，持续特效一律是 Perfect
-                good: false,
+                tint: holdGood
+                    ? player.respack.colorGood
+                    : player.respack.colorPerfect,
+                good: holdGood,
             });
 
             hold.nextEffectBeats = holdBeats + 0.5;
@@ -1871,7 +1875,7 @@ export class Player extends EventTarget {
     // 有颜色序列的线一律不动（那是谱面自己指定的）。
     //
     // 注意：本方法在 `#only(simulator)` 块里，块本身是注释，这里不能用块注释。
-    showsAPFC = false;
+    showsAPFC = true;
 
     // 判定线最终用的颜色（`base` 是谱面/资源包给的原色）
     private lineRenderColor(judgeLine: JudgeLine, base: RGB): RGB {
