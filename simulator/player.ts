@@ -3570,12 +3570,14 @@ export class Player extends EventTarget {
             context.scale(1, -1);
         }
         const simGrade = this.playState.judged.get(note);
+
+        // alpha 必须**从确定值算起**，不能在上一笔的 globalAlpha 上累乘：
+        // 前一个正在淡出的 tap 会把它压到接近 0，而下一个音符如果既不是 miss 也不带
+        // note.alpha，就压根不会重置 —— 于是紧跟着的 hold 也被一起变淡（看起来像 tap 消失）
+        let simAlpha = opac ? note.alpha / 255 : 1;
+
         // 判 miss 的音符压暗：autoplay 里它一直是亮的，可玩模式要能看出「这个漏了」
-        if (simGrade === "miss") {
-            context.globalAlpha = 0.35;
-        } else if (opac) {
-            context.globalAlpha = note.alpha / 255;
-        }
+        if (simGrade === "miss") simAlpha *= 0.35;
 
         // 重播窗口（继续后倒回去的那几秒）：这些音符已经作废，半透明放一遍
         const simRewindUntil = this.playState.rewindUntilMs;
@@ -3584,9 +3586,7 @@ export class Player extends EventTarget {
         if (simRewindActive) {
             const simNoteMs = this.chart.timeCalculator.toSeconds(TC.toBeats(note.startTime)) * 1000;
 
-            if (simNoteMs >= simRewindUntil - PLAY_REWIND_MS) {
-                context.globalAlpha *= 0.35;
-            }
+            if (simNoteMs >= simRewindUntil - PLAY_REWIND_MS) simAlpha *= 0.35;
         } else if (!simGrade && note.type !== NoteType.hold) {
             // 没被判掉就过线的音符：40ms 内淡出到 0。
             // hold 例外 —— 它要到 160ms 之后被判 miss 才变半透明，
@@ -3594,10 +3594,10 @@ export class Player extends EventTarget {
             const simStart = this.chart.timeCalculator.toSeconds(TC.toBeats(note.startTime));
             const simPassed = this.time - simStart;
 
-            if (simPassed > 0) {
-                context.globalAlpha *= Math.max(0, 1 - simPassed / 0.04);
-            }
+            if (simPassed > 0) simAlpha *= Math.max(0, 1 - simPassed / 0.04);
         }
+
+        context.globalAlpha = simAlpha;
 
         if (note.type === NoteType.hold) {
             positionY = isJudging ? zero : positionY;
