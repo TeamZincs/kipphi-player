@@ -54,6 +54,8 @@ interface PlayHold {
     target: PlayTarget;
     // 头判出来的等级，尾巴结算时用它
     grade: PlayGrade;
+    // 头判定时的偏差（毫秒），尾巴结算成功才记进偏移统计
+    deltaMs: number;
     // 已经连续多少帧没有手按在判定带里。中间换手断一帧不算断，超过 1 帧才判 miss
     released: number;
     // 下一次持续打击特效的拍数（每拍两个 → 半拍一个）
@@ -311,15 +313,19 @@ function playSettle(state: PlayState, target: PlayTarget, grade: PlayGrade): voi
     playAdvance(state);
 }
 
-// 找这个触点当下该判的音符头；多个候选取位置最近的
-function playPick(
+/**
+ * 找这个触点当下该判的音符
+ *
+ * 三类**平行**：`tap/hold`、`drag`、`flick` 各自独立，同一帧里可以各判一个
+ * （比如手指落下同时打到一个 tap 和一个 drag）。每类内部仍然取位置最近的。
+ */
+function playPickAll(
     state: PlayState,
     nowMs: number,
     touch: PlayTouch,
     firstFrame: boolean,
-): PlayTarget | null {
-    let best: PlayTarget | null = null;
-    let bestDistance = Infinity;
+): PlayTarget[] {
+    const best = new Map<string, { target: PlayTarget; distance: number }>();
 
     for (let i = state.cursor; i < state.targets.length; i++) {
         const target = state.targets[i]!;
@@ -328,31 +334,28 @@ function playPick(
         if (state.settled.has(target)) continue;
         if (nowMs - target.timeMs > state.goodMs) continue;
 
-        // tap / hold 只认触点出现的第一帧；drag / flick 与它们平行，照常判
-        if (!firstFrame && (target.kind === "tap" || target.kind === "hold")) {
-            continue;
-        }
+        const group = target.kind === "tap" || target.kind === "hold"
+            ? "tapHold"
+            : target.kind;
+
+        // tap / hold 只认触点出现的第一帧
+        if (group === "tapHold" && !firstFrame) continue;
+        // flick 要「这次加速还没用掉」
+        if (group === "flick" && !(touch.armed && !touch.used)) continue;
 
         // 垂直判定：只比触点离音符轴线的横向距离，超出带宽就当没点中
         const distance = playNoteDistance(target, touch);
 
         if (distance > PLAY_BAND_HALF) continue;
 
-        if (distance < bestDistance) {
-            bestDistance = distance;
-            best = target;
+        const current = best.get(group);
+
+        if (!current || distance < current.distance) {
+            best.set(group, { target, distance });
         }
     }
 
-    return best;
-}
-
-function playCanJudge(target: PlayTarget, nowMs: number, touch: PlayTouch): boolean {
-    // flick 必须先加速到阈值。drag 只要进了 160ms 窗口就判 ——
-    // 提前判上不影响表现：音效和特效都排到它自己的时刻（playTick 里的 sounds / hitEffects）
-    if (target.kind === "flick") return touch.armed && !touch.used;
-
-    return true;
+    return [...best.values()].map((entry) => entry.target);
 }
 
 // 每帧推进一次判定（由 render() 里调）
@@ -383,9 +386,8 @@ export function playTick(player: Player): void {
 
         touch.frames++;
 
-        const target = playPick(state, nowMs, touch, firstFrame);
-
-        if (!target || !playCanJudge(target, nowMs, touch)) continue;
+        // 同一帧三类可以各判一个（tap/hold、drag、flick 平行）
+        for (const target of playPickAll(state, nowMs, touch, firstFrame)) {
 
         const abs = Math.abs(nowMs - target.timeMs);
         // drag / flick 没有 Good 档：只要判上了就是 Perfect
@@ -396,9 +398,12 @@ export function playTick(player: Player): void {
                     ? "perfect"
                     : "good";
 
-        // 打击偏移直方图：8ms 一桶（±160ms → ±20 桶）
-        const bucket = Math.round((nowMs - target.timeMs) / 8);
-        state.offsetHistogram.set(bucket, (state.offsetHistogram.get(bucket) ?? 0) + 1);
+        // 打击偏移直方图：8ms 一桶（±160ms → ±20 桶）。
+        // hold 要等尾巴结算成功才记，中途断掉的不进统计
+        if (!target.isHold) {
+            const bucket = Math.round((nowMs - target.timeMs) / 8);
+            state.offsetHistogram.set(bucket, (state.offsetHistogram.get(bucket) ?? 0) + 1);
+        }
 
         // 打击音：tap / hold 当场响；flick / drag 提前判上，但声音排到它自己的时刻
         const sound: PlaySound = {
@@ -439,6 +444,7 @@ export function playTick(player: Player): void {
             state.holding.set(target.note, {
                 target,
                 grade,
+                deltaMs: nowMs - target.timeMs,
                 released: 0,
                 nextEffectBeats: player.renderingBeats + 0.5,
             });
@@ -448,12 +454,11 @@ export function playTick(player: Player): void {
             playSettle(state, target, grade);
         }
 
-        if (target.kind === "flick") {
-            touch.armed = false;
-            touch.used = true;
+            if (target.kind === "flick") {
+                touch.armed = false;
+                touch.used = true;
+            }
         }
-
-        // （tap / hold 的第一帧限制在 playPick 里，按帧号过滤）
     }
 
     // 2. hold：按到 endMs - PLAY_HOLD_TAIL ms 就算完成；提前松手算 miss
@@ -463,6 +468,13 @@ export function playTick(player: Player): void {
         if (nowMs >= releaseMs) {
             state.holding.delete(note);
             playCount(state, hold.grade);
+
+            // 完整按满才算一次有效打击，现在才记进偏移统计
+            const holdBucket = Math.round(hold.deltaMs / 8);
+            state.offsetHistogram.set(
+                holdBucket,
+                (state.offsetHistogram.get(holdBucket) ?? 0) + 1,
+            );
 
             continue;
         }
