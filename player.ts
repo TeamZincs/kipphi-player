@@ -781,22 +781,12 @@ function playPointerDown(player: Player, event: PointerEvent): void {
         return;
     }
 
-    // 2. 按钮（暂停界面 / 结算界面）
-    if (state.buttons.length > 0) {
-        const hit = state.buttons.find((button) =>
-            pixels.x >= button.x && pixels.x <= button.x + button.w
-            && pixels.y >= button.y && pixels.y <= button.y + button.h);
+    const inside = (button: { x: number; y: number; w: number; h: number }) =>
+        pixels.x >= button.x && pixels.x <= button.x + button.w
+        && pixels.y >= button.y && pixels.y <= button.y + button.h;
 
-        if (hit) {
-            playButton(player, hit.id);
-
-            return;
-        }
-    }
-
-    if (state.paused) return;
-
-    // 3. 双击画布：暂停
+    // 2. 暂停控件：只有双击它才暂停（在画布上随便双击不该停）
+    const pauseButton = state.buttons.find((button) => button.id === "pause" && inside(button));
     const doubleTap = now - state.lastTapAt < 300
         && Math.hypot(pixels.x - state.lastTapX, pixels.y - state.lastTapY) < 60;
 
@@ -804,11 +794,23 @@ function playPointerDown(player: Player, event: PointerEvent): void {
     state.lastTapX = pixels.x;
     state.lastTapY = pixels.y;
 
-    if (doubleTap) {
-        playPause(player);
+    if (pauseButton) {
+        if (doubleTap) playPause(player);
+
+        // 点在控件上不当判定用
+        return;
+    }
+
+    // 3. 其它按钮（暂停界面 / 结算界面）
+    const hit = state.buttons.find(inside);
+
+    if (hit) {
+        playButton(player, hit.id);
 
         return;
     }
+
+    if (state.paused) return;
 
     state.touches.set(event.pointerId, {
         id: event.pointerId,
@@ -880,30 +882,107 @@ export function playDetach(player: Player): void {
     player.playState.touches.clear();
 }
 
-// 界面上的按钮：圆角矩形 + 文字，同时把命中区记到 state 里
+type PlayIcon = "play" | "arrow" | "pause";
+
+// 图形按钮：圆角方块 + 图标，**不写字**，同时把命中区记到 state 里
 function playDrawButton(
     player: Player,
     x: number,
     y: number,
-    w: number,
-    h: number,
-    label: string,
+    size: number,
     id: string,
+    icon: PlayIcon,
 ): void {
     const hud = player.overlayContext;
 
     hud.fillStyle = "#fff2";
     hud.beginPath();
-    hud.roundRect(x, y, w, h, h * 0.22);
+    hud.roundRect(x, y, size, size, size * 0.28);
     hud.fill();
 
-    hud.fillStyle = "#fff";
-    hud.textAlign = "center";
-    hud.textBaseline = "middle";
-    hud.font = `${Math.round(h * 0.42)}px phigros`;
-    hud.fillText(label, x + w / 2, y + h / 2);
+    playDrawIcon(hud, x, y, size, icon);
 
-    player.playState.buttons.push({ id, x, y, w, h });
+    player.playState.buttons.push({ id, x, y, w: size, h: size });
+}
+
+function playDrawIcon(
+    hud: Player["overlayContext"],
+    x: number,
+    y: number,
+    size: number,
+    icon: PlayIcon,
+): void {
+    if (icon === "play") {
+        // 实心三角
+        hud.fillStyle = "#fff";
+        hud.beginPath();
+        hud.moveTo(x + size * 0.34, y + size * 0.24);
+        hud.lineTo(x + size * 0.78, y + size * 0.5);
+        hud.lineTo(x + size * 0.34, y + size * 0.76);
+        hud.closePath();
+        hud.fill();
+
+        return;
+    }
+
+    if (icon === "pause") {
+        // 两条竖杠
+        const barW = size * 0.14;
+        const barH = size * 0.44;
+
+        hud.fillStyle = "#fff";
+        hud.fillRect(x + size * 0.32 - barW / 2, y + size / 2 - barH / 2, barW, barH);
+        hud.fillRect(x + size * 0.66 - barW / 2, y + size / 2 - barH / 2, barW, barH);
+
+        return;
+    }
+
+    // 环形箭头（重来）
+    const cx = x + size / 2;
+    const cy = y + size / 2;
+    const r = size * 0.28;
+    const start = Math.PI * 1.15;
+    const end = Math.PI * 2.1;
+
+    hud.strokeStyle = "#fff";
+    hud.lineWidth = size * 0.11;
+    hud.beginPath();
+    hud.arc(cx, cy, r, start, end);
+    hud.stroke();
+
+    // 箭头尖
+    const tipX = cx + Math.cos(end) * r;
+    const tipY = cy + Math.sin(end) * r;
+
+    hud.fillStyle = "#fff";
+    hud.beginPath();
+    hud.moveTo(tipX + size * 0.09, tipY);
+    hud.lineTo(tipX - size * 0.06, tipY - size * 0.11);
+    hud.lineTo(tipX - size * 0.06, tipY + size * 0.11);
+    hud.closePath();
+    hud.fill();
+}
+
+// 暂停控件：右上角一个「两条杠」的按钮，**在 render 的最后一步画**，
+// 所以它在所有层之上，也永远盖在结算界面上面
+export function playDrawControls(player: Player): void {
+    const state = player.playState;
+
+    if (state.ready || state.paused) return;
+
+    const hud = player.overlayContext;
+    const canvas = player.canvas;
+    const size = Math.round(canvas.height * 0.09);
+    const pad = Math.round(canvas.height * 0.03);
+    const x = canvas.width - size - pad;
+    const y = pad;
+
+    hud.save();
+    hud.setTransform(identity);
+    hud.globalAlpha = 0.85;
+    playDrawButton(player, x, y, size, "pause", "pause");
+    hud.globalAlpha = 1;
+    hud.restore();
 }
 
 // 准备场景 / 暂停界面 / 倒计时
@@ -942,20 +1021,13 @@ export function playDrawOverlay(player: Player): void {
         hud.fillStyle = "#000C";
         hud.fillRect(0, 0, w, h);
 
-        const buttonW = w * 0.24;
-        const buttonH = h * 0.1;
-        const gap = w * 0.04;
-        const x0 = (w - (buttonW * 2 + gap)) / 2;
-        const y0 = h / 2 - buttonH / 2;
+        const size = h * 0.16;
+        const gap = w * 0.06;
+        const x0 = w / 2 - size - gap / 2;
+        const y0 = h / 2 - size / 2;
 
-        playDrawButton(player, x0, y0, buttonW, buttonH, "重玩", "restart");
-        playDrawButton(player, x0 + buttonW + gap, y0, buttonW, buttonH, "继续", "resume");
-
-        hud.fillStyle = "#fff";
-        hud.textAlign = "center";
-        hud.textBaseline = "bottom";
-        hud.font = `${Math.round(h * 0.035)}px phigros`;
-        hud.fillText("已暂停", w / 2, y0 - h * 0.03);
+        playDrawButton(player, x0, y0, size, "restart", "arrow");
+        playDrawButton(player, x0 + size + gap, y0, size, "resume", "play");
     }
 
     if (state.rewindUntilMs > 0) {
@@ -2626,31 +2698,12 @@ export class Player extends EventTarget {
             hud.fillRect(x + barW * 0.15, axisY - barH, barW * 0.7, barH);
         }
 
-        // 曲绘左下角的「重玩」：画在曲名上面一点，命中区记进 state.buttons
+        // 整个画布左下角的「重玩」：图形按钮，贴画布边距，不在曲绘里
         {
-            const buttonW = artW * 0.24;
-            const buttonH = artH * 0.11;
-            const buttonX = artX + artW * 0.04;
-            const buttonY = artY + artH * 0.62;
+            const size = Math.round(h * 0.1);
+            const pad = Math.round(h * 0.035);
 
-            hud.fillStyle = "#fff3";
-            hud.beginPath();
-            hud.roundRect(buttonX, buttonY, buttonW, buttonH, buttonH * 0.25);
-            hud.fill();
-
-            hud.fillStyle = "#fff";
-            hud.textAlign = "center";
-            hud.textBaseline = "middle";
-            hud.font = `${Math.round(buttonH * 0.45)}px phigros`;
-            hud.fillText("重玩", buttonX + buttonW / 2, buttonY + buttonH / 2);
-
-            this.playState.buttons.push({
-                id: "restart",
-                x: buttonX,
-                y: buttonY,
-                w: buttonW,
-                h: buttonH,
-            });
+            playDrawButton(this, pad, h - size - pad, size, "restart", "arrow");
         }
 } */
 
@@ -2935,6 +2988,11 @@ export class Player extends EventTarget {
 
         // 曲终结算（默认关，`showsResult` 打开才画）
         if (this.showsResult) this.renderResult();
+
+/* #only(simulator) {
+        // 暂停控件放最后画：盖在所有东西（含结算界面）之上
+        playDrawControls(this);
+} */
 
 // #begin(default,simulator)
         // 收集到的绘制在这里一次性排序、合批、实例化绘制，然后清空图层记录
