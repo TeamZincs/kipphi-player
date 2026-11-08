@@ -255,14 +255,7 @@ function playBuildIndex(player: Player): void {
                                     kind,
                                     timeMs: tc.toSeconds(TC.toBeats(note.startTime)) * 1000,
                                     endMs: tc.toSeconds(TC.toBeats(note.endTime)) * 1000,
-                                    // 单看 `holds` 不可靠：一条 hold 有可能先被 nnLists 那轮收掉
-                                    // （去重后 isHold 就成了 false，头判完就地结算、身子不画了）。
-                                    // 音符自己的类型才是准的。
-                                    //
-                                    // 短 hold 也不需要在这里改成 tap：`releaseMs = endMs - PLAY_HOLD_TAIL`
-                                    // 本来就会落到过去，头判完下一帧立刻结算，判定上已经等效；
-                                    // 真改成 tap 反而会让渲染走 tap 的分支（判完立刻消失）。
-                                    isHold: holds || note.type === NoteType.hold,
+                                    isHold: holds,
                                 });
                             }
                         }
@@ -3650,7 +3643,7 @@ export class Player extends EventTarget {
         // console.log("hyw?");
         // console.log(note, this.beats)
 /* #only(simulator) {
-        // 过了判定点还没被判掉的音符：再留 200ms 做淡出，不能一到点就不画
+        // 过了判定点还没被判掉的音符：再留 40ms 做淡出，不能一到点就不画
         const simEndBeats = TC.toBeats(note.endTime);
         // 淡出只是视觉上的 40ms，判定窗口不受影响（Good 仍是 160ms）
         const simFading = !this.playState.judged.has(note)
