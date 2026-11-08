@@ -252,18 +252,23 @@ function playNotePoint(
     return { x: point.x, y: point.y };
 }
 
-// 触点离音符轴线的横向距离：把触点变到判定线的局部坐标系，只比 x
-// （垂直判定 —— 沿带状区域无限长，纵向的分量不算）
+// 触点离音符的距离：触点换到判定线的局部坐标系，**x、y 两个分量都算**
+// 音符落在 `(positionX, 0)` 上，所以判定带是「以音符为圆心、半径 PLAY_BAND_HALF 的圆」，
+// 不再是「横着一条无限长的带」。
 function playNoteDistance(target: PlayTarget, touch: PlayTouch): number {
     const matrix = target.line.renderMatrix;
+    const noteX = target.note.positionX;
 
     if (!matrix) {
-        return Math.abs(target.line.transformedX + target.note.positionX - touch.x);
+        return Math.hypot(
+            target.line.transformedX + noteX - touch.x,
+            target.line.transformedY - touch.y,
+        );
     }
 
     const local = new Coordinate(touch.x, touch.y).mul(matrix.invert());
 
-    return Math.abs(local.x - target.note.positionX);
+    return Math.hypot(local.x - noteX, local.y);
 }
 
 function playAdvance(state: PlayState): void {
