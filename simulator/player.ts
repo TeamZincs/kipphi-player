@@ -410,7 +410,10 @@ export function playTick(player: Player): void {
 
         // 打击偏移直方图：8ms 一桶（±160ms → ±20 桶）。
         // hold 要等尾巴结算成功才记，中途断掉的不进统计
-        if (!target.isHold) {
+        // 只有 tap 的 delta 是真·打击时机（hold 头在尾巴结算时记、用的是同一个 delta）。
+        // drag 是「进 160ms 窗口就判」，delta 恒为 -160；flick 是加速到阈值就判 ——
+        // 这两个量的是规则本身，不是手速，记进来就是 -160 桶上一座假峰。
+        if (target.kind === "tap") {
             const bucket = Math.round((nowMs - target.timeMs) / 8);
             state.offsetHistogram.set(bucket, (state.offsetHistogram.get(bucket) ?? 0) + 1);
         }

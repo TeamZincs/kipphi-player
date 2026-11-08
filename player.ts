@@ -413,7 +413,10 @@ export function playTick(player: Player): void {
 
         // 打击偏移直方图：8ms 一桶（±160ms → ±20 桶）。
         // hold 要等尾巴结算成功才记，中途断掉的不进统计
-        if (!target.isHold) {
+        // 只有 tap 的 delta 是真·打击时机（hold 头在尾巴结算时记、用的是同一个 delta）。
+        // drag 是「进 160ms 窗口就判」，delta 恒为 -160；flick 是加速到阈值就判 ——
+        // 这两个量的是规则本身，不是手速，记进来就是 -160 桶上一座假峰。
+        if (target.kind === "tap") {
             const bucket = Math.round((nowMs - target.timeMs) / 8);
             state.offsetHistogram.set(bucket, (state.offsetHistogram.get(bucket) ?? 0) + 1);
         }
@@ -2155,22 +2158,22 @@ export class Player extends EventTarget {
         const h = canvas.height;
         const t = this.resultEnter;
 
-        /* #only(simulator) {
+/* #only(simulator) {
         const resultPerfect = this.playState.perfect;
         const resultGood = this.playState.good;
         const resultMiss = this.playState.miss;
         const resultMaxCombo = this.playState.maxCombo;
         const resultScore = this.playState.score;
         const resultTotal = this.playState.targets.length;
-        } */
-        // #begin(default)
+} */
+// #begin(default)
         const resultPerfect = 0;
         const resultGood = 0;
         const resultMiss = 0;
         const resultMaxCombo = this.currentCombo;
         const resultScore = 0;
         const resultTotal = 0;
-        // #end
+// #end
 
         // 准确度：分数里扣掉连击分（10_0000 * combo/物量），剩下的占 90_0000 的百分比
         const resultAccuracy = resultTotal > 0
@@ -2306,7 +2309,7 @@ export class Player extends EventTarget {
             hud.fillText(label, cx, judgeY + h * 0.055);
         });
 
-        /* #only(simulator) {
+/* #only(simulator) {
         // 打击偏移直方图（8ms 一桶）：全部朝上，横轴在下面
         const histogram = this.playState.offsetHistogram;
         const bucketMs = 8;
@@ -2350,7 +2353,7 @@ export class Player extends EventTarget {
             hud.fillStyle = bucket === 0 ? "#fff" : bucket < 0 ? "#8cf" : "#fc8";
             hud.fillRect(cx - barW * 0.35, axisY - barH, barW * 0.7, barH);
         }
-        } */
+} */
 
         hud.restore();
     }
@@ -2506,11 +2509,11 @@ export class Player extends EventTarget {
         context.save()
         // drawLine(hitContext, 0, 900, 1350, 0);
 
-        /* #only(simulator) {
+/* #only(simulator) {
         // 打击特效必须在**合帧之前**画：之前塞在 playTick（render 末尾）里、
         // 还画在 base 层，早就过了 flush，所以一帧都看不见
         playDrawHits(this);
-        } */
+} */
 
         if (!this.gpu) {
             // GPU 模式下图层各自带 z，交给 GPU 排序，不需要手动合成
@@ -2584,13 +2587,13 @@ export class Player extends EventTarget {
 
             chartUI.font = "40px phigros";
             // score
-            // #begin(default)
+// #begin(default)
             const score = combo / chart.maxCombo * 100_0000;
-            // #end
-            /* #only(simulator) {
+// #end
+/* #only(simulator) {
             // 可玩模式：分数由判定算出来（playUpdateScore），不再按 combo 估算
             const score = this.playState.score;
-            } */
+} */
             const text = score.toFixed(0).padStart(7, "0")
             chartUI.textBaseline = "top";
             setTransformAlphaScaleColor(chart.scoreAttach, WHITE, identity.translate(hw - 39, -hh + 30))
@@ -3043,11 +3046,11 @@ export class Player extends EventTarget {
                     if (list instanceof HNList) {
                         // 可玩模式下打击特效由 playDrawHits 按判定结果画，
                         // 不再让 autoplay 按「过了就算命中」给每个音符铺一遍
-                        // #begin(default)
+// #begin(default)
                         this.renderHoldHitEffects(myMatrix, list, beats, hitRenderLimitBeats, beats, timeCalculator)
                     } else {
                         this.renderHitEffects(myMatrix, list, hitRenderLimitBeats, beats, timeCalculator)
-                        // #end
+// #end
                     }
                 }
                 // console.timeEnd("Rendering hit effects");
@@ -3059,9 +3062,9 @@ export class Player extends EventTarget {
         // 自动播放的打击音只留在 autoplay 构建里：
         // 可玩构建由判定驱动（playTick 里按判定结果 playNoteSound），
         // 否则同一个音符会被 renderLine 和判定各响一次
-        // #begin(default)
+// #begin(default)
         this.playSounds();
-        // #end
+// #end
     }
     lastUnplayedNNNode: NNNode | NNNodeLike<NodeType.TAIL>;
     /**
@@ -3248,7 +3251,7 @@ export class Player extends EventTarget {
     renderNote(note: Note, chord: boolean, positionY: number, beats: number, cover: boolean, endpositionY?: number) {
         // console.log("hyw?");
         // console.log(note, this.beats)
-        /* #only(simulator) {
+/* #only(simulator) {
         // 过了判定点还没被判掉的音符：再留 200ms 做淡出，不能一到点就不画
         const simEndBeats = TC.toBeats(note.endTime);
         // 淡出只是视觉上的 40ms，判定窗口不受影响（Good 仍是 160ms）
@@ -3257,22 +3260,22 @@ export class Player extends EventTarget {
         if (simEndBeats < beats && !simFading) {
             return;
         }
-        } */
-        // #begin(default)
+} */
+// #begin(default)
         if (TC.toBeats(note.endTime) < beats) {
             return;
         }
-        // #end
+// #end
         if (TC.toBeats(note.startTime) - note.visibleBeats > beats) {
             return;
         }
-        /* #only(simulator) {
+/* #only(simulator) {
         // tap 判完就消失；flick / drag 提前判掉时还要画到它自己的时刻，
         // 对应的打击特效也排在那一刻（见 playTick 里的 hitEffects）
         if (note.type === NoteType.tap && this.playState.judged.has(note)) {
             return;
         }
-        } */
+} */
 
         const isJudging = TC.toBeats(note.startTime) <= beats
         if (positionY < 0 && (!endpositionY || endpositionY < 0) && cover && !isJudging) {
@@ -3305,7 +3308,7 @@ export class Player extends EventTarget {
         if (!note.above) {
             context.scale(1, -1);
         }
-        /* #only(simulator) {
+/* #only(simulator) {
         const simGrade = this.playState.judged.get(note);
         // 判 miss 的音符压暗：autoplay 里它一直是亮的，可玩模式要能看出「这个漏了」
         if (simGrade === "miss") {
@@ -3324,12 +3327,12 @@ export class Player extends EventTarget {
                 context.globalAlpha *= Math.max(0, 1 - simPassed / 0.04);
             }
         }
-        } */
-        // #begin(default)
+} */
+// #begin(default)
         if (opac) {
             context.globalAlpha = note.alpha / 255;
         }
-        // #end
+// #end
         if (note.type === NoteType.hold) {
             positionY = isJudging ? zero : positionY;
             length = isJudging ? (endpositionY - zero) : length;
