@@ -252,7 +252,14 @@ function playBuildIndex(player: Player): void {
                                     kind,
                                     timeMs: tc.toSeconds(TC.toBeats(note.startTime)) * 1000,
                                     endMs: tc.toSeconds(TC.toBeats(note.endTime)) * 1000,
-                                    isHold: holds,
+                                    // 单看 `holds` 不可靠：一条 hold 有可能先被 nnLists 那轮收掉
+                                    // （去重后 isHold 就成了 false，头判完就地结算、身子不画了）。
+                                    // 音符自己的类型才是准的。
+                                    //
+                                    // 短 hold 也不需要在这里改成 tap：`releaseMs = endMs - PLAY_HOLD_TAIL`
+                                    // 本来就会落到过去，头判完下一帧立刻结算，判定上已经等效；
+                                    // 真改成 tap 反而会让渲染走 tap 的分支（判完立刻消失）。
+                                    isHold: holds || note.type === NoteType.hold,
                                 });
                             }
                         }
