@@ -163,6 +163,8 @@ export interface PlayState {
     lastTapY: number;
     // 当前这一帧的按钮命中区（画布像素），由 overlay 绘制时填
     buttons: { id: string; x: number; y: number; w: number; h: number }[];
+    // 谱面 UI 那个暂停图标的矩形（画布像素），渲染时按真实变换算出来
+    pauseRect: { x: number; y: number; w: number; h: number } | null;
 }
 
 export function createPlayState(
@@ -197,6 +199,7 @@ export function createPlayState(
         lastTapX: 0,
         lastTapY: 0,
         buttons: [],
+        pauseRect: null,
     };
 }
 
@@ -787,7 +790,7 @@ function playPointerDown(player: Player, event: PointerEvent): void {
 
     // 2. 暂停图标（谱面 UI 自己画的那个）：双击它才暂停，
     //    在画布别处双击不该停（否则打歌时连点两下就断了）
-    const onPauseIcon = playHitPause(standard);
+    const onPauseIcon = playHitPause(state, pixels);
     const doubleTap = now - state.lastTapAt < 300
         && Math.hypot(pixels.x - state.lastTapX, pixels.y - state.lastTapY) < 60;
 
@@ -964,20 +967,43 @@ function playDrawIcon(
     hud.fill();
 }
 
-// 谱面 UI 自带的暂停图标（`chart.pauseAttach`，见 render 里那两笔 fillRect）。
-// 标准坐标 = 以画布左上角为原点、宽度按 1350 折算，所以这里直接写死它的矩形。
-//
-// 画的地方是 `translate(-hw + 39, -hh + 30)`（hw = 675、hh = 高度的一半），
-// 原点落在画布中心，于是图标左上角就是 (39, 30)，两个 8×30 的竖杠横向铺到 24。
-const PLAY_PAUSE_RECT = { x: 39, y: 30, w: 24, h: 30 };
+// 谱面 UI 自带的暂停图标：矩形不写死，由渲染时真正生效的变换反算出来
+// （记录在 `playState.pauseRect`，坐标是画布像素）
+function playHitPause(state: PlayState, pixels: { x: number; y: number }): boolean {
+    const rect = state.pauseRect;
 
-function playHitPause(standard: { x: number; y: number }): boolean {
+    if (!rect) return false;
+
     const pad = 16;
 
-    return standard.x >= PLAY_PAUSE_RECT.x - pad
-        && standard.x <= PLAY_PAUSE_RECT.x + PLAY_PAUSE_RECT.w + pad
-        && standard.y >= PLAY_PAUSE_RECT.y - pad
-        && standard.y <= PLAY_PAUSE_RECT.y + PLAY_PAUSE_RECT.h + pad;
+    return pixels.x >= rect.x - pad && pixels.x <= rect.x + rect.w + pad
+        && pixels.y >= rect.y - pad && pixels.y <= rect.y + rect.h + pad;
+}
+
+// 把局部矩形经一次 2D 仿射变换后求包围盒（DOMMatrix / Matrix33 都是 a~f 六个分量）
+function playTransformRect(
+    matrix: { a: number; b: number; c: number; d: number; e: number; f: number },
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+): { x: number; y: number; w: number; h: number } {
+    const point = (px: number, py: number) => ({
+        x: matrix.a * px + matrix.c * py + matrix.e,
+        y: matrix.b * px + matrix.d * py + matrix.f,
+    });
+    const corners = [point(x, y), point(x + w, y), point(x, y + h), point(x + w, y + h)];
+    const xs = corners.map((corner) => corner.x);
+    const ys = corners.map((corner) => corner.y);
+    const minX = Math.min(...xs);
+    const minY = Math.min(...ys);
+
+    return {
+        x: minX,
+        y: minY,
+        w: Math.max(...xs) - minX,
+        h: Math.max(...ys) - minY,
+    };
 }
 
 // 准备场景 / 暂停界面 / 倒计时
@@ -2951,6 +2977,17 @@ export class Player extends EventTarget {
             setTransformAlphaScaleColor(chart.pauseAttach, WHITE, identity.translate(-hw + 39, -hh + 30))
             chartUI.fillRect(0, 2, 8, 30)
             chartUI.fillRect(16, 2, 8, 30)
+/* #only(simulator) {
+            // 记下图标此刻在画布像素下的矩形：用**当前真正生效**的变换反算，
+            // attach 自带的变换、结算退场位移都会自动算进去，不用写死坐标
+            this.playState.pauseRect = playTransformRect(
+                chartUI.getTransform() as any,
+                0,
+                2,
+                24,
+                32,
+            );
+} */
 
             // bar
             const progress = this.time / chart.duration;
