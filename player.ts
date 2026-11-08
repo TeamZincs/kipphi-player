@@ -1848,11 +1848,49 @@ export class Player extends EventTarget {
 // #end
     playing: boolean;
 
+// #begin(default)
+    /** 编辑器里选中的那条线染绿；可玩构建换成 FC / AP 指示器（见另一份实现） */
+    private lineRenderColor(judgeLine: JudgeLine, base: RGB): RGB {
+        return this.greenLine === judgeLine.id ? [100, 255, 100] : base;
+    }
+// #end
+
 /* #only(simulator) {
     // 可玩模式：谱面只读，判定状态全在这个对象里（见文件顶部那段条件编译块）
     readonly playState: PlayState = createPlayState();
     // 输入有没有挂上，避免重复绑定
     playAttached = false;
+
+    // FC / AP 指示器
+    //
+    // 开着时，**没有颜色序列**的判定线按当前成绩染色：
+    // - 从没出现过 good 以下 —— 保持原本的默认颜色
+    // - 出现过 good、但没有 miss —— 资源包里 colorGood 那个浅蓝
+    // - 出现过 miss —— 白色
+    //
+    // 有颜色序列的线一律不动（那是谱面自己指定的）。
+    //
+    // 注意：本方法在 `#only(simulator)` 块里，块本身是注释，这里不能用块注释。
+    showsAPFC = false;
+
+    // 判定线最终用的颜色（`base` 是谱面/资源包给的原色）
+    private lineRenderColor(judgeLine: JudgeLine, base: RGB): RGB {
+        if (!this.showsAPFC) return base;
+        // 谱面自己指定了颜色序列就别覆盖
+        if (judgeLine.extendedLayer.color) return base;
+
+        const state = this.playState;
+
+        if (state.miss > 0) return [255, 255, 255];
+
+        if (state.good > 0) {
+            const hex = this.respack.colorGood;
+
+            return [(hex >>> 24) & 0xff, (hex >>> 16) & 0xff, (hex >>> 8) & 0xff];
+        }
+
+        return base;
+    }
 
     // 进准备场景，点一下才开始
     async startPlay(): Promise<void> {
@@ -1887,7 +1925,10 @@ export class Player extends EventTarget {
     lastBeats: number;
     lastRenderingBeats: number;
 
+// #begin(default)
+    /** 编辑器里要高亮的那条判定线；只有 autoplay / 编辑器构建有 */
     greenLine: number = 0;
+// #end
 
     currentCombo: number = 0;
     lastUncountedNNN: NNNOrTail | null = null;
@@ -3140,7 +3181,13 @@ export class Player extends EventTarget {
         const context = this.chartUIContext;
         const timeCalculator = this.chart.timeCalculator;
         const curveFPS = this.curveFPS;
+// #begin(default)
         const line = this.chart.judgeLines[this.greenLine];
+// #end
+/* #only(simulator) {
+        // 可玩构建没有 greenLine，曲线调试固定看第 0 条
+        const line = this.chart.judgeLines[0];
+} */
         const curveMinDuration = this.curveMinDuration;
         // const beatss: number[] = [];
         // const beatss2: number[] = [];
@@ -3268,8 +3315,11 @@ export class Player extends EventTarget {
         }
         if (!hasText && !hasUIAttached && alpha > 0) {
             if (textureName === "line.png") {
-                const lineColor: RGB = judgeLine.color = judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [200, 200, 120];
-                context.fillStyle = rgba(...(this.greenLine === judgeLine.id ? ([100, 255, 100] as RGB) : lineColor), alpha / 255)
+                const lineColor: RGB = judgeLine.color = this.lineRenderColor(
+                    judgeLine,
+                    judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [200, 200, 120],
+                );
+                context.fillStyle = rgba(...lineColor, alpha / 255)
                 const scaledWidth = BASE_LINE_LENGTH * scaleX;
                 const scaledHeight = LINE_WIDTH * scaleY;
                 context.fillRect(-scaledWidth * anchor[0], -scaledHeight * anchor[1], scaledWidth, scaledHeight)
@@ -3278,7 +3328,10 @@ export class Player extends EventTarget {
                 context.save();
                 context.scale(scaleX, scaleY);
                 this.renderedTextures++;
-                const lineColor: RGB = judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [255, 255, 255];
+                const lineColor: RGB = this.lineRenderColor(
+                    judgeLine,
+                    judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [255, 255, 255],
+                );
                 context.globalAlpha = alpha / 255;
                 const bitmap = this.textureMapping.get(textureName);
                 let texture: ImageBitmap | OffscreenCanvas = bitmap;
@@ -3290,9 +3343,19 @@ export class Player extends EventTarget {
                 this.tinter.setTint(context, lineColor);
                 context.drawImage(texture,
                     -width * anchor[0], -height * anchor[1], width, height);
+// #begin(default)
                 if (this.showsLineID || this.greenLine === judgeLine.id) {
+// #end
+/* #only(simulator) {
+                if (this.showsLineID) {
+} */
                     const context = this.layers[TEXTURE_BOUNDS_LAYER][1];
+// #begin(default)
                     context.strokeStyle = this.greenLine === judgeLine.id ? "rgb(100, 255, 100)" : "#FFF4";
+// #end
+/* #only(simulator) {
+                    context.strokeStyle = "#FFF4";
+} */
                     context.lineWidth = 3;
                     context.setLineDash([20, 10, 5, 10]);
                     context.strokeRect(-width * anchor[0] * scaleX, -height * anchor[1] * scaleY, width * scaleX, height * scaleY);
