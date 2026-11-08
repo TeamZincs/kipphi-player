@@ -325,7 +325,9 @@ function playPickAll(
     touch: PlayTouch,
     firstFrame: boolean,
 ): PlayTarget[] {
-    const best = new Map<string, { target: PlayTarget; distance: number }>();
+    const result: PlayTarget[] = [];
+    let tapHold: { target: PlayTarget; distance: number } | null = null;
+    let flick: { target: PlayTarget; distance: number } | null = null;
 
     for (let i = state.cursor; i < state.targets.length; i++) {
         const target = state.targets[i]!;
@@ -348,14 +350,24 @@ function playPickAll(
 
         if (distance > PLAY_BAND_HALF) continue;
 
-        const current = best.get(group);
+        if (group === "drag") {
+            // drag 没有限流：一帧内带里有多少条就判多少条
+            result.push(target);
 
-        if (!current || distance < current.distance) {
-            best.set(group, { target, distance });
+            continue;
+        }
+
+        if (group === "tapHold") {
+            if (!tapHold || distance < tapHold.distance) tapHold = { target, distance };
+        } else if (!flick || distance < flick.distance) {
+            flick = { target, distance };
         }
     }
 
-    return [...best.values()].map((entry) => entry.target);
+    if (tapHold) result.push(tapHold.target);
+    if (flick) result.push(flick.target);
+
+    return result;
 }
 
 // 每帧推进一次判定（由 render() 里调）
