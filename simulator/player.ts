@@ -346,7 +346,9 @@ function playPickAll(
     firstFrame: boolean,
 ): PlayTarget[] {
     const result: PlayTarget[] = [];
-    let tapHold: { target: PlayTarget; distance: number } | null = null;
+    // tap 和 hold 头分开比：tap 永远优先，只有带里没有 tap 时才轮到 hold 头
+    let tap: { target: PlayTarget; distance: number } | null = null;
+    let hold: { target: PlayTarget; distance: number } | null = null;
     let flick: { target: PlayTarget; distance: number } | null = null;
 
     for (let i = state.cursor; i < state.targets.length; i++) {
@@ -379,13 +381,21 @@ function playPickAll(
         }
 
         if (group === "tapHold") {
-            if (!tapHold || distance < tapHold.distance) tapHold = { target, distance };
+            if (target.kind === "tap") {
+                if (!tap || distance < tap.distance) tap = { target, distance };
+            } else if (!hold || distance < hold.distance) {
+                hold = { target, distance };
+            }
         } else if (!flick || distance < flick.distance) {
             flick = { target, distance };
         }
     }
 
-    if (tapHold) result.push(tapHold.target);
+    // tap 优先于 hold 头：同一帧里带内两者都在，也只判 tap，
+    // hold 头留到下一帧（那时还没判的话）
+    if (tap) result.push(tap.target);
+    else if (hold) result.push(hold.target);
+
     if (flick) result.push(flick.target);
 
     return result;
