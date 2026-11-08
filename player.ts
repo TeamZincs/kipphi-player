@@ -65,8 +65,7 @@ interface PlayHold {
 // hold 末尾的豁免时长在 constants.ts（PLAY_HOLD_TAIL）
 
 // Phigros 是**垂直判定**：以音符所在的那条轴线为中心，一条无限长的带状区域都能判，
-// 带宽取画布宽度的 1/5。
-const PLAY_BAND_HALF = 270;
+const PLAY_BAND_HALF = 150;
 
 interface PlayHit {
     // 标准坐标
