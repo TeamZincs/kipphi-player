@@ -3643,10 +3643,13 @@ export class Player extends EventTarget {
         // console.log("hyw?");
         // console.log(note, this.beats)
 /* #only(simulator) {
-        // 过了判定点还没被判掉的音符：再留 40ms 做淡出，不能一到点就不画
+        // 过了判定点还没被判掉的音符：再留 40ms 做淡出，不能一到点就不画。
+        // **仅限非 hold**：hold 的尾巴几乎和头重合，多画这 40ms 会让整条落到判定线
+        // 后面，而绘制时 positionY / length 是按“在线上”算的，符号一翻就画到另一侧去了
         const simEndBeats = TC.toBeats(note.endTime);
         // 淡出只是视觉上的 40ms，判定窗口不受影响（Good 仍是 160ms）
         const simFading = !this.playState.judged.has(note)
+            && note.type !== NoteType.hold
             && this.time <= this.chart.timeCalculator.toSeconds(simEndBeats) + 0.04;
         if (simEndBeats < beats && !simFading) {
             return;
