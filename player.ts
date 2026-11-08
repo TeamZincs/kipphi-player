@@ -252,23 +252,41 @@ function playNotePoint(
     return { x: point.x, y: point.y };
 }
 
-// 触点离音符的距离：触点换到判定线的局部坐标系，**x、y 两个分量都算**
-// 音符落在 `(positionX, 0)` 上，所以判定带是「以音符为圆心、半径 PLAY_BAND_HALF 的圆」，
-// 不再是「横着一条无限长的带」。
-function playNoteDistance(target: PlayTarget, touch: PlayTouch): number {
+// 触点换到判定线的局部坐标（判定圆的旋转、翻转都跟着线走）
+function playTouchLocal(target: PlayTarget, touch: PlayTouch): { x: number; y: number } | null {
     const matrix = target.line.renderMatrix;
-    const noteX = target.note.positionX;
 
-    if (!matrix) {
+    if (!matrix) return null;
+
+    const local = new Coordinate(touch.x, touch.y).mul(matrix.invert());
+
+    return { x: local.x, y: local.y };
+}
+
+// **判定范围**：只看横向 —— Phigros 是垂直判定，以音符所在轴线为中心的无限长带状区域
+function playNoteDistance(target: PlayTarget, touch: PlayTouch): number {
+    const local = playTouchLocal(target, touch);
+
+    if (!local) {
+        return Math.abs(target.line.transformedX + target.note.positionX - touch.x);
+    }
+
+    return Math.abs(local.x - target.note.positionX);
+}
+
+// **优先级**：x、y 都算。同一条带里可能有多个音符（比如上下分布的两条线），
+// 谁更近按二维距离排，而不是只看横向
+function playNotePriority(target: PlayTarget, touch: PlayTouch): number {
+    const local = playTouchLocal(target, touch);
+
+    if (!local) {
         return Math.hypot(
-            target.line.transformedX + noteX - touch.x,
+            target.line.transformedX + target.note.positionX - touch.x,
             target.line.transformedY - touch.y,
         );
     }
 
-    const local = new Coordinate(touch.x, touch.y).mul(matrix.invert());
-
-    return Math.hypot(local.x - noteX, local.y);
+    return Math.hypot(local.x - target.note.positionX, local.y);
 }
 
 function playAdvance(state: PlayState): void {
@@ -350,10 +368,11 @@ function playPickAll(
         // flick 要「这次加速还没用掉」
         if (group === "flick" && !(touch.armed && !touch.used)) continue;
 
-        // 垂直判定：只比触点离音符轴线的横向距离，超出带宽就当没点中
-        const distance = playNoteDistance(target, touch);
+        // 范围：垂直判定，超出带宽就当没点中（只看横向）
+        if (playNoteDistance(target, touch) > PLAY_BAND_HALF) continue;
 
-        if (distance > PLAY_BAND_HALF) continue;
+        // 优先级：带里可能有好几个，按二维距离挑最近的
+        const distance = playNotePriority(target, touch);
 
         if (group === "drag") {
             // drag 没有限流：一帧内带里有多少条就判多少条
