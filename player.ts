@@ -785,8 +785,9 @@ function playPointerDown(player: Player, event: PointerEvent): void {
         pixels.x >= button.x && pixels.x <= button.x + button.w
         && pixels.y >= button.y && pixels.y <= button.y + button.h;
 
-    // 2. 暂停控件：只有双击它才暂停（在画布上随便双击不该停）
-    const pauseButton = state.buttons.find((button) => button.id === "pause" && inside(button));
+    // 2. 暂停图标（谱面 UI 自己画的那个）：双击它才暂停，
+    //    在画布别处双击不该停（否则打歌时连点两下就断了）
+    const onPauseIcon = playHitPause(standard);
     const doubleTap = now - state.lastTapAt < 300
         && Math.hypot(pixels.x - state.lastTapX, pixels.y - state.lastTapY) < 60;
 
@@ -794,10 +795,10 @@ function playPointerDown(player: Player, event: PointerEvent): void {
     state.lastTapX = pixels.x;
     state.lastTapY = pixels.y;
 
-    if (pauseButton) {
+    if (onPauseIcon) {
         if (doubleTap) playPause(player);
 
-        // 点在控件上不当判定用
+        // 点在图标上不当判定用
         return;
     }
 
@@ -963,26 +964,20 @@ function playDrawIcon(
     hud.fill();
 }
 
-// 暂停控件：右上角一个「两条杠」的按钮，**在 render 的最后一步画**，
-// 所以它在所有层之上，也永远盖在结算界面上面
-export function playDrawControls(player: Player): void {
-    const state = player.playState;
+// 谱面 UI 自带的暂停图标（`chart.pauseAttach`，见 render 里那两笔 fillRect）。
+// 标准坐标 = 以画布左上角为原点、宽度按 1350 折算，所以这里直接写死它的矩形。
+//
+// 画的地方是 `translate(-hw + 39, -hh + 30)`（hw = 675、hh = 高度的一半），
+// 原点落在画布中心，于是图标左上角就是 (39, 30)，两个 8×30 的竖杠横向铺到 24。
+const PLAY_PAUSE_RECT = { x: 39, y: 30, w: 24, h: 30 };
 
-    if (state.ready || state.paused) return;
+function playHitPause(standard: { x: number; y: number }): boolean {
+    const pad = 16;
 
-    const hud = player.overlayContext;
-    const canvas = player.canvas;
-    const size = Math.round(canvas.height * 0.09);
-    const pad = Math.round(canvas.height * 0.03);
-    const x = canvas.width - size - pad;
-    const y = pad;
-
-    hud.save();
-    hud.setTransform(identity);
-    hud.globalAlpha = 0.85;
-    playDrawButton(player, x, y, size, "pause", "pause");
-    hud.globalAlpha = 1;
-    hud.restore();
+    return standard.x >= PLAY_PAUSE_RECT.x - pad
+        && standard.x <= PLAY_PAUSE_RECT.x + PLAY_PAUSE_RECT.w + pad
+        && standard.y >= PLAY_PAUSE_RECT.y - pad
+        && standard.y <= PLAY_PAUSE_RECT.y + PLAY_PAUSE_RECT.h + pad;
 }
 
 // 准备场景 / 暂停界面 / 倒计时
@@ -2988,11 +2983,6 @@ export class Player extends EventTarget {
 
         // 曲终结算（默认关，`showsResult` 打开才画）
         if (this.showsResult) this.renderResult();
-
-/* #only(simulator) {
-        // 暂停控件放最后画：盖在所有东西（含结算界面）之上
-        playDrawControls(this);
-} */
 
 // #begin(default,simulator)
         // 收集到的绘制在这里一次性排序、合批、实例化绘制，然后清空图层记录
