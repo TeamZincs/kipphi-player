@@ -313,12 +313,13 @@ function playSettle(state: PlayState, target: PlayTarget, grade: PlayGrade): voi
     playAdvance(state);
 }
 
-/**
- * 找这个触点当下该判的音符
- *
- * 三类**平行**：`tap/hold`、`drag`、`flick` 各自独立，同一帧里可以各判一个
- * （比如手指落下同时打到一个 tap 和一个 drag）。每类内部仍然取位置最近的。
- */
+// 找这个触点当下该判的音符
+//
+// 三类**平行**：`tap/hold`、`drag`、`flick` 各自独立，同一帧里互不影响。
+// tap/hold 和 flick 各取最近的一个，drag 没有限流 —— 带里有几条就判几条。
+//
+// 注意：这个函数在 `#only(simulator)` 块里，块本身是注释，所以这里不能用
+// `/** … * /` 那种块注释（会提前闭合，默认构建直接语法错误）。一律用 `//`。
 function playPickAll(
     state: PlayState,
     nowMs: number,
