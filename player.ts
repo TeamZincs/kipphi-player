@@ -88,6 +88,8 @@ interface PlayHit {
     size: number;
     // 染色：Good 用资源包里的 colorGood
     tint: number;
+    // 是否用 Good 版贴图。hold 只有头那一下可能是 good，后面的持续特效一律 false
+    good: boolean;
 }
 
 // 排期播放的打击音：提前判掉的 flick / drag 用
@@ -524,6 +526,7 @@ export function playTick(player: Player): void {
                 grade === "good"
                     ? player.respack.colorGood
                     : player.respack.colorPerfect,
+            good: grade === "good",
         });
 
         // hold 一律等尾巴结算（一个 hold = 一个物量、一个 combo）：
@@ -594,6 +597,8 @@ export function playTick(player: Player): void {
                 at: player.time,
                 size: player.hitEffectSize,
                 tint: player.respack.colorPerfect,
+                // hold 只有头那一下可能是 good，持续特效一律是 Perfect
+                good: false,
             });
 
             hold.nextEffectBeats = holdBeats + 0.5;
@@ -668,6 +673,7 @@ function playDrawHits(player: Player): void {
             hit.size,
             player.time - hit.at,
             hit.tint as any,
+            hit.good,
         );
     }
     context.restore();

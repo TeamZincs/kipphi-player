@@ -76,7 +76,9 @@ export class Respack {
         cy: number,
         width: number,
         timeOrBeats: number,
-        tint?: HEX
+        tint?: HEX,
+        /** 明确指定用哪张预染贴图：true = Good 版、false = Perfect 版、省略 = 按 tint 猜 */
+        good?: boolean
     ) => void;
     spawnHitDrawer() {
         const frames = this.hitFxFrames;
@@ -86,18 +88,24 @@ export class Respack {
         const fh = this.HIT_FX.height / frames[1];
         const asp = fh / fw;
         const tinter = this.tinter;
-        this.hitDrawer = (ctx, cx, cy, width, time, tint) => {
+        this.hitDrawer = (ctx, cx, cy, width, time, tint, good) => {
             const frame = Math.floor(time / duration * totalFrames);
             const fx = frame % frames[0];
             const fy = Math.floor(frame / frames[0]);
             const height = width * asp;
             // Perfect / Good 有现成预染好的贴图，直接换图；
+            // 优先用调用方显式给的 `good`，不靠颜色比较 ——
+            // 有些资源包把 colorGood 和 colorPerfect 配成同一个值，比颜色会永远命中 Good 那张
             // 其它 tint（判定线自定义色）才走运行时染色，否则会叠两层
-            const preTinted = tint === this.colorGood
+            const preTinted = good === true
                 ? this.HIT_FX_GOOD
-                : tint === this.colorPerfect
+                : good === false
                     ? this.HIT_FX
-                    : null;
+                    : tint === this.colorGood
+                        ? this.HIT_FX_GOOD
+                        : tint === this.colorPerfect
+                            ? this.HIT_FX
+                            : null;
             const needTint = typeof tint === "number" && tint !== 0xffffff && !preTinted;
             if (needTint) {
                 tinter.setTint(ctx, hex2rgb(tint));
