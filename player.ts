@@ -150,6 +150,19 @@ export interface PlayState {
     perfectMs: number;
     goodMs: number;
     flickSpeed: number;
+
+    // 准备场景：还没点「开始」
+    ready: boolean;
+    // 暂停中（双击画布进入）
+    paused: boolean;
+    // 继续之后要重播到这一刻（毫秒）：这之前的 note 不判、半透明，屏幕上显示倒计时
+    rewindUntilMs: number;
+    // 双击检测
+    lastTapAt: number;
+    lastTapX: number;
+    lastTapY: number;
+    // 当前这一帧的按钮命中区（画布像素），由 overlay 绘制时填
+    buttons: { id: string; x: number; y: number; w: number; h: number }[];
 }
 
 export function createPlayState(
@@ -177,6 +190,13 @@ export function createPlayState(
         perfectMs,
         goodMs,
         flickSpeed,
+        ready: false,
+        paused: false,
+        rewindUntilMs: 0,
+        lastTapAt: 0,
+        lastTapX: 0,
+        lastTapY: 0,
+        buttons: [],
     };
 }
 
@@ -428,10 +448,16 @@ export function playTick(player: Player): void {
 
     if (!player.playing) return;
 
+    // 准备场景 / 暂停：什么都不判
+    if (state.ready || state.paused) return;
+
     // `player.time` 里已经带了 `baseOffset` 和 `chart.offset`
     // （见 get currentTime：current - chart.offset/1000 + baseOffset），
     // 所以这里直接读，别再加一次，否则会重复偏移
     const nowMs = player.time * 1000;
+
+    // 继续之后重播的那几秒：音符已经作废，只放画面、不判定
+    if (state.rewindUntilMs > 0 && nowMs < state.rewindUntilMs) return;
 
     // 0. 到点该响的打击音
     playFlushSounds(player);
@@ -654,15 +680,142 @@ function playToStandard(player: Player, event: PointerEvent): { x: number; y: nu
     };
 }
 
-function playPointerDown(player: Player, event: PointerEvent): void {
-    const point = playToStandard(player, event);
+// 画布像素坐标：overlay 的按钮是按画布位图尺寸画的，和标准坐标不是一回事
+function playToCanvas(player: Player, event: PointerEvent): { x: number; y: number } {
+    const rect = player.canvas.getBoundingClientRect();
 
-    player.playState.touches.set(event.pointerId, {
+    return {
+        x: (event.clientX - rect.left) * player.canvas.width / Math.max(rect.width, 1),
+        y: (event.clientY - rect.top) * player.canvas.height / Math.max(rect.height, 1),
+    };
+}
+
+// 继续的时候往回倒多久
+const PLAY_REWIND_MS = 3000;
+
+function playPause(player: Player): void {
+    const state = player.playState;
+
+    if (state.paused || state.ready) return;
+
+    state.paused = true;
+    state.touches.clear();
+    player.pause();
+}
+
+function playResume(player: Player): void {
+    const state = player.playState;
+
+    if (!state.paused) return;
+
+    state.paused = false;
+
+    // 往回倒 3 秒。这一段已经放过了，重播时不判、也不计 miss
+    const fromMs = Math.max(player.time * 1000 - PLAY_REWIND_MS, 0);
+
+    state.rewindUntilMs = player.time * 1000;
+
+    // 窗口里的音符直接作废：不判、不计 miss，画面上仍然半透明地放一遍
+    for (const target of state.targets) {
+        if (target.timeMs > state.rewindUntilMs) break;
+        if (state.settled.has(target)) continue;
+
+        state.settled.add(target);
+    }
+
+    playAdvance(state);
+
+    player.renderingBeats = player.chart.timeCalculator.secondsToBeats(fromMs / 1000);
+    player.play();
+}
+
+function playRestart(player: Player): void {
+    const state = player.playState;
+
+    state.judged.clear();
+    state.holding.clear();
+    state.touches.clear();
+    state.settled.clear();
+    state.hitEffects.length = 0;
+    state.sounds.length = 0;
+    state.offsetHistogram.clear();
+    state.buttons = [];
+    state.cursor = 0;
+    state.builtFor = null;
+    state.perfect = 0;
+    state.good = 0;
+    state.miss = 0;
+    state.combo = 0;
+    state.maxCombo = 0;
+    state.score = 0;
+    state.paused = false;
+    state.ready = false;
+    state.rewindUntilMs = 0;
+    state.lastTapAt = 0;
+
+    // 结算界面也退掉
+    player.resultStarted = false;
+    player.resultElapsed = 0;
+
+    player.renderingBeats = 0;
+    player.play();
+}
+
+function playButton(player: Player, id: string): void {
+    if (id === "restart") playRestart(player);
+    else if (id === "resume") playResume(player);
+    else if (id === "pause") playPause(player);
+}
+
+function playPointerDown(player: Player, event: PointerEvent): void {
+    const state = player.playState;
+    const standard = playToStandard(player, event);
+    const pixels = playToCanvas(player, event);
+    const now = performance.now();
+
+    // 1. 准备场景：点一下才开始
+    if (state.ready) {
+        state.ready = false;
+        player.play();
+
+        return;
+    }
+
+    // 2. 按钮（暂停界面 / 结算界面）
+    if (state.buttons.length > 0) {
+        const hit = state.buttons.find((button) =>
+            pixels.x >= button.x && pixels.x <= button.x + button.w
+            && pixels.y >= button.y && pixels.y <= button.y + button.h);
+
+        if (hit) {
+            playButton(player, hit.id);
+
+            return;
+        }
+    }
+
+    if (state.paused) return;
+
+    // 3. 双击画布：暂停
+    const doubleTap = now - state.lastTapAt < 300
+        && Math.hypot(pixels.x - state.lastTapX, pixels.y - state.lastTapY) < 60;
+
+    state.lastTapAt = now;
+    state.lastTapX = pixels.x;
+    state.lastTapY = pixels.y;
+
+    if (doubleTap) {
+        playPause(player);
+
+        return;
+    }
+
+    state.touches.set(event.pointerId, {
         id: event.pointerId,
-        x: point.x,
-        y: point.y,
+        x: standard.x,
+        y: standard.y,
         speed: 0,
-        lastX: point.x,
+        lastX: standard.x,
         lastAt: performance.now(),
         armed: false,
         used: false,
@@ -727,32 +880,100 @@ export function playDetach(player: Player): void {
     player.playState.touches.clear();
 }
 
-// 进入谱面前的场景：盖一层「点击开始」，等到 pointerdown 才放行
-export async function playReady(player: Player): Promise<void> {
+// 界面上的按钮：圆角矩形 + 文字，同时把命中区记到 state 里
+function playDrawButton(
+    player: Player,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    label: string,
+    id: string,
+): void {
+    const hud = player.overlayContext;
+
+    hud.fillStyle = "#fff2";
+    hud.beginPath();
+    hud.roundRect(x, y, w, h, h * 0.22);
+    hud.fill();
+
+    hud.fillStyle = "#fff";
+    hud.textAlign = "center";
+    hud.textBaseline = "middle";
+    hud.font = `${Math.round(h * 0.42)}px phigros`;
+    hud.fillText(label, x + w / 2, y + h / 2);
+
+    player.playState.buttons.push({ id, x, y, w, h });
+}
+
+// 准备场景 / 暂停界面 / 倒计时
+//
+// 全部画在 overlay 层，每帧重画 —— 不能像以前那样直接往
+// `canvas.getContext("2d")` 上涂：GPU 后端下那个 context 是 null，
+// 场景根本画不出来（点开始就直接开打了）。
+//
+// 注意：这个函数在 `#only(simulator)` 块里，块本身是注释，别在这里用块注释。
+export function playDrawOverlay(player: Player): void {
+    const state = player.playState;
+    const hud = player.overlayContext;
     const canvas = player.canvas;
-    const context = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
 
-    if (!context) return;
+    // 每帧重建命中区（结算界面的「重玩」按钮会在 renderResult 里追加）
+    state.buttons = [];
 
-    context.save();
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.fillStyle = "#000A";
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.fillStyle = "#FFF";
-    context.textAlign = "center";
-    context.textBaseline = "middle";
-    context.font = `${Math.round(canvas.height / 14)}px phigros`;
-    context.fillText("点击开始", canvas.width / 2, canvas.height / 2);
-    context.restore();
+    if (!state.ready && !state.paused && state.rewindUntilMs === 0) return;
 
-    await new Promise<void>((resolve) => {
-        const once = (): void => {
-            canvas.removeEventListener("pointerdown", once);
-            resolve();
-        };
+    hud.save();
+    hud.setTransform(identity);
 
-        canvas.addEventListener("pointerdown", once);
-    });
+    if (state.ready) {
+        hud.fillStyle = "#000B";
+        hud.fillRect(0, 0, w, h);
+        hud.fillStyle = "#fff";
+        hud.textAlign = "center";
+        hud.textBaseline = "middle";
+        hud.font = `${Math.round(h / 12)}px phigros`;
+        hud.fillText("点击开始", w / 2, h / 2);
+    }
+
+    if (state.paused) {
+        hud.fillStyle = "#000C";
+        hud.fillRect(0, 0, w, h);
+
+        const buttonW = w * 0.24;
+        const buttonH = h * 0.1;
+        const gap = w * 0.04;
+        const x0 = (w - (buttonW * 2 + gap)) / 2;
+        const y0 = h / 2 - buttonH / 2;
+
+        playDrawButton(player, x0, y0, buttonW, buttonH, "重玩", "restart");
+        playDrawButton(player, x0 + buttonW + gap, y0, buttonW, buttonH, "继续", "resume");
+
+        hud.fillStyle = "#fff";
+        hud.textAlign = "center";
+        hud.textBaseline = "bottom";
+        hud.font = `${Math.round(h * 0.035)}px phigros`;
+        hud.fillText("已暂停", w / 2, y0 - h * 0.03);
+    }
+
+    if (state.rewindUntilMs > 0) {
+        if (player.time * 1000 < state.rewindUntilMs) {
+            // 重播那几秒：屏幕中间显示剩余秒数
+            const remain = Math.ceil((state.rewindUntilMs - player.time * 1000) / 1000);
+
+            hud.fillStyle = "#fff";
+            hud.textAlign = "center";
+            hud.textBaseline = "middle";
+            hud.font = `${Math.round(h * 0.16)}px phigros`;
+            hud.fillText(String(remain), w / 2, h / 2);
+        } else {
+            state.rewindUntilMs = 0;
+        }
+    }
+
+    hud.restore();
 }
 } */
 import type { Respack } from "./respack";
@@ -1538,9 +1759,13 @@ export class Player extends EventTarget {
     async startPlay(): Promise<void> {
         if (this.playState.targets.length === 0) playBuildIndex(this);
 
-        await playReady(this);
+        // 先进准备场景：画面上盖一层「点击开始」，等玩家点一下才 play()
+        // （以前在这里 await 一个 promise 并直接往 canvas.getContext("2d") 上画，
+        //   GPU 后端下那个 context 是 null，场景画不出来，于是点开始就直接开打了）
+        this.playState.ready = true;
+        this.playState.paused = false;
+        this.playState.rewindUntilMs = 0;
         playAttach(this);
-        this.play();
     }
 
     // 退出可玩模式：摘输入、暂停；战绩还在 this.playState 里，想看随时看
@@ -2400,6 +2625,33 @@ export class Player extends EventTarget {
             hud.fillStyle = bucket < 0 ? "#8cf" : "#fc8";
             hud.fillRect(x + barW * 0.15, axisY - barH, barW * 0.7, barH);
         }
+
+        // 曲绘左下角的「重玩」：画在曲名上面一点，命中区记进 state.buttons
+        {
+            const buttonW = artW * 0.24;
+            const buttonH = artH * 0.11;
+            const buttonX = artX + artW * 0.04;
+            const buttonY = artY + artH * 0.62;
+
+            hud.fillStyle = "#fff3";
+            hud.beginPath();
+            hud.roundRect(buttonX, buttonY, buttonW, buttonH, buttonH * 0.25);
+            hud.fill();
+
+            hud.fillStyle = "#fff";
+            hud.textAlign = "center";
+            hud.textBaseline = "middle";
+            hud.font = `${Math.round(buttonH * 0.45)}px phigros`;
+            hud.fillText("重玩", buttonX + buttonW / 2, buttonY + buttonH / 2);
+
+            this.playState.buttons.push({
+                id: "restart",
+                x: buttonX,
+                y: buttonY,
+                w: buttonW,
+                h: buttonH,
+            });
+        }
 } */
 
         hud.restore();
@@ -2560,6 +2812,7 @@ export class Player extends EventTarget {
         // 打击特效必须在**合帧之前**画：之前塞在 playTick（render 末尾）里、
         // 还画在 base 层，早就过了 flush，所以一帧都看不见
         playDrawHits(this);
+        playDrawOverlay(this);
 } */
 
         if (!this.gpu) {
@@ -3364,12 +3617,23 @@ export class Player extends EventTarget {
             context.globalAlpha = note.alpha / 255;
         }
 
-        // 没被判掉就过线的音符：40ms 内淡出到 0。
-        // hold 例外 —— 它要到 160ms 之后被判 miss 才变半透明，
-        // 中途先淡出会变成「闪没一下又回来」
-        if (!simGrade && note.type !== NoteType.hold) {
+        // 重播窗口（继续后倒回去的那几秒）：这些音符已经作废，半透明放一遍
+        const simRewindUntil = this.playState.rewindUntilMs;
+        const simRewindActive = simRewindUntil > 0 && this.time * 1000 <= simRewindUntil;
+
+        if (simRewindActive) {
+            const simNoteMs = this.chart.timeCalculator.toSeconds(TC.toBeats(note.startTime)) * 1000;
+
+            if (simNoteMs >= simRewindUntil - PLAY_REWIND_MS) {
+                context.globalAlpha *= 0.35;
+            }
+        } else if (!simGrade && note.type !== NoteType.hold) {
+            // 没被判掉就过线的音符：40ms 内淡出到 0。
+            // hold 例外 —— 它要到 160ms 之后被判 miss 才变半透明，
+            // 中途先淡出会变成「闪没一下又回来」
             const simStart = this.chart.timeCalculator.toSeconds(TC.toBeats(note.startTime));
             const simPassed = this.time - simStart;
+
             if (simPassed > 0) {
                 context.globalAlpha *= Math.max(0, 1 - simPassed / 0.04);
             }
