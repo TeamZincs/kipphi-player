@@ -67,6 +67,18 @@ interface PlayHold {
 // Phigros 是**垂直判定**：以音符所在的那条轴线为中心，一条无限长的带状区域都能判，
 const PLAY_BAND_HALF = 150;
 
+// 打击偏移直方图：8ms 一桶、共 40 个桶，覆盖 [-160, 160)
+// 桶是**左闭右开** `[k*8, (k+1)*8)`：0 刻度正好落在 -1 和 0 两桶之间，
+// 而不是某一组的中心（否则会出现一个「以 0 为中心」的白条）
+const PLAY_HIT_BUCKET_MS = 8;
+const PLAY_HIT_BUCKETS = 40;
+
+function playHitBucket(deltaMs: number): number {
+    const half = PLAY_HIT_BUCKETS / 2;
+
+    return Math.max(-half, Math.min(half - 1, Math.floor(deltaMs / PLAY_HIT_BUCKET_MS)));
+}
+
 interface PlayHit {
     // 标准坐标
     x: number;
@@ -450,7 +462,7 @@ export function playTick(player: Player): void {
         // drag 是「进 160ms 窗口就判」，delta 恒为 -160；flick 是加速到阈值就判 ——
         // 这两个量的是规则本身，不是手速，记进来就是 -160 桶上一座假峰。
         if (target.kind === "tap") {
-            const bucket = Math.round((nowMs - target.timeMs) / 8);
+            const bucket = playHitBucket(nowMs - target.timeMs);
             state.offsetHistogram.set(bucket, (state.offsetHistogram.get(bucket) ?? 0) + 1);
         }
 
@@ -519,7 +531,7 @@ export function playTick(player: Player): void {
             playCount(state, hold.grade);
 
             // 完整按满才算一次有效打击，现在才记进偏移统计
-            const holdBucket = Math.round(hold.deltaMs / 8);
+            const holdBucket = playHitBucket(hold.deltaMs);
             state.offsetHistogram.set(
                 holdBucket,
                 (state.offsetHistogram.get(holdBucket) ?? 0) + 1,
@@ -2345,13 +2357,15 @@ export class Player extends EventTarget {
 /* #only(simulator) {
         // 打击偏移直方图（8ms 一桶）：全部朝上，横轴在下面
         const histogram = this.playState.offsetHistogram;
-        const bucketMs = 8;
-        const maxBucket = Math.round(160 / bucketMs);
+        const buckets = PLAY_HIT_BUCKETS;
+        const half = buckets / 2;
         const histW = panelW * 0.92;
         const histH = artH * 0.18;
         const histX = panelX + panelW * 0.04;
         const axisY = artY + artH * 0.86;
-        const barW = histW / (maxBucket * 2 + 1);
+        // 40 个桶平分，每个桶占 barW；刻度画在桶的**边界**上，
+        // 所以 0 正好落在 -1 和 0 两桶之间
+        const barW = histW / buckets;
 
         let peak = 1;
 
@@ -2376,15 +2390,15 @@ export class Player extends EventTarget {
             hud.fillText(String(ms), x, axisY + h * 0.012);
         }
 
-        // 柱子（一律朝上）
+        // 柱子（一律朝上）。桶是左闭右开：-1 号是 [-8, 0)，0 号是 [0, 8)
         for (const [bucket, count] of histogram) {
-            if (Math.abs(bucket) > maxBucket) continue;
+            if (bucket < -half || bucket >= half) continue;
 
             const barH = Math.max(1, (count / peak) * histH);
-            const cx = histX + (bucket + maxBucket) * barW + barW / 2;
+            const x = histX + (bucket + half) * barW;
 
-            hud.fillStyle = bucket === 0 ? "#fff" : bucket < 0 ? "#8cf" : "#fc8";
-            hud.fillRect(cx - barW * 0.35, axisY - barH, barW * 0.7, barH);
+            hud.fillStyle = bucket < 0 ? "#8cf" : "#fc8";
+            hud.fillRect(x + barW * 0.15, axisY - barH, barW * 0.7, barH);
         }
 } */
 
