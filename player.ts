@@ -2857,8 +2857,9 @@ export class Player extends EventTarget {
             const videoNode = chart.video.name.getNodeAt(renderingBeats);
             const video = videoNode.value;
             const videoScale = videoNode.scale;
-            const dim = chart.video.dim.getValueAt(renderingBeats);
-            const alpha = chart.video.alpha.getValueAt(renderingBeats);
+            // alpha/dim 是**视频段局部时间**的序列，走节点上的求值接口
+            const dim = videoNode.evalDim(renderingBeats);
+            const alpha = videoNode.evalAlpha(renderingBeats);
             const name = video.trim();
             if (name === "" || !this.videoMapping.has(name)) {
                 return;
