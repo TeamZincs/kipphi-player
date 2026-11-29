@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 
-import { compile, formatTags, intersects, parse, parseTags, render, switchTo } from "./condcomp";
+import { compile, formatTags, intersects, parse, parseTags, render, switchTo } from "condcomp";
 
 const SOURCE = [
     "// #begin(default,simulator)",

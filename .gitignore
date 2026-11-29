@@ -38,3 +38,6 @@ test
 
 # 播放器构建产物（bun run build）
 
+
+# 临时的构建/打包目录
+.tmp-dist/

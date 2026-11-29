@@ -10,3 +10,4 @@ buildFile("./respack.ts")
 
 cp("./constants.ts", "./render/constants.ts", { force: true });
 cp("./respack-phira.ts", "./render/respack-phira.ts", { force: true });
+cp("./tinter.ts", "./render/tinter.ts", { force: true });

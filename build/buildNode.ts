@@ -1,49 +1,18 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs';
 import { join } from 'path';
 
+import { compile } from 'condcomp';
+
+/**
+ * 把带条件编译标记的源码编译成 `render` 变体
+ *
+ * 标记语义由 condcomp 提供（`// #begin(tag,...) … // #end` 与
+ * `/* #only(tag) { … } *\/`，与目标 tag 有交集才参与构建）。
+ * 这里以前自己用正则处理，标记改版后与源码对不上：正则多了一个捕获组，
+ * 块内容会被替换成字面量 `render`；结束标记也还按旧的 `#end(default)` 匹配。
+ */
 function processFile(content: string): string {
-    // 先处理 /* #node { ... } */ 注释块
-    // 使用正则匹配多行注释，提取内部内容
-    content = content.replace(/\/\*\s*#node\s*\{([\s\S]*?)\}\s*\*\//g, (match, innerContent) => {
-        // 返回注释内的内容
-        return innerContent.trim();
-    });
-
-    // 再处理 //#default ... //#enddefault 块（按行处理，因为可能是多行）
-    const lines = content.split('\n');
-    const result: string[] = [];
-    let i = 0;
-    let inDefaultBlock = false;
-
-    while (i < lines.length) {
-        const trimmed = lines[i].trim();
-
-        // 检查是否是 //#default 开始标记
-        if (trimmed.startsWith('//') && trimmed.includes('#default')) {
-            inDefaultBlock = true;
-            i++;
-            continue;
-        }
-
-        // 检查是否是 //#enddefault 结束标记
-        if (trimmed.startsWith('//') && trimmed.includes('#enddefault')) {
-            inDefaultBlock = false;
-            i++;
-            continue;
-        }
-
-        // 如果在 default 块中，跳过
-        if (inDefaultBlock) {
-            i++;
-            continue;
-        }
-
-        // 普通行，保留
-        result.push(lines[i]);
-        i++;
-    }
-
-    return result.join('\n');
+    return compile(content, ['render']);
 }
 
 export function buildFile(inputFile: string): void {
@@ -70,8 +39,8 @@ if (import.meta.main) {
     const args = process.argv.slice(2);
 
     if (args.length === 0) {
-        console.log('Usage: ts-node build/buildNode.ts <input-file>');
-        console.log('Example: ts-node build/buildNode.ts player.ts');
+        console.log('Usage: bun build/buildNode.ts <input-file>');
+        console.log('Example: bun build/buildNode.ts player.ts');
         process.exit(1);
     }
 
