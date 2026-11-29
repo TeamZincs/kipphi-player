@@ -87,6 +87,8 @@ interface PlayHit {
     tint: number;
     // 是否用 Good 版贴图。hold 只有头那一下可能是 good，后面的持续特效一律 false
     good: boolean;
+    // 打击特效的 z（PZP 的 zIndexHitEffects，没设置就是 HIT_EFFECT_LAYER）
+    z: number;
 }
 
 // 排期播放的打击音：提前判掉的 flick / drag 用
@@ -524,6 +526,7 @@ export function playTick(player: Player): void {
                     ? player.respack.colorGood
                     : player.respack.colorPerfect,
             good: grade === "good",
+            z: target.note.zIndexHitEffects ?? HIT_EFFECT_LAYER,
         });
 
         // hold 一律等尾巴结算（一个 hold = 一个物量、一个 combo）：
@@ -600,6 +603,7 @@ export function playTick(player: Player): void {
                     ? player.respack.colorGood
                     : player.respack.colorPerfect,
                 good: holdGood,
+                z: hold.target.note.zIndexHitEffects ?? HIT_EFFECT_LAYER,
             });
 
             hold.nextEffectBeats = holdBeats + 0.5;
@@ -667,6 +671,7 @@ function playDrawHits(player: Player): void {
         // 排在未来（提前判掉的 flick / drag）：时间没到就先不冒
         if (player.time < hit.at) continue;
 
+        player.setDrawZ(context, hit.z);
         player.respack.hitDrawer(
             context,
             hit.x,
@@ -1080,7 +1085,7 @@ import "./polyfill";
 import type { VideoFrameSource } from "./video";
 
 
-import { AnyGPUContext2D, drawRoundedImage, getRoundedBottomShadow, type EffectRequest, type EffectShader, type EffectUniforms, type LayerContext2D } from "./context";
+import { AnyGPUContext2D, drawRoundedImage, getRoundedBottomShadow, type EffectRange, type EffectRequest, type EffectShader, type EffectUniforms, type LayerContext2D } from "./context";
 
 /**
  * 绘图上下文：
@@ -1547,63 +1552,62 @@ function effectProgress(effect: EffectStartNode, beats: number): number {
 interface EffectWindow {
     from: number;
     to: number;
-    /** 相交但不包含时是否「吞掉」交集 */
+    /** 相交但不包含时（非法组合）是否优先留下 */
     exclusive: boolean;
     chain: EffectRequest[];
-    /** 声明顺序：平局时后写的赢 */
-    order: number;
 }
 
 /**
- * 挑出负责 `[from, to)` 这一段的特效。
+ * 把一个特效区间挂进特效树，返回是否挂上了（`false` = 非法冲突，被丢掉）。
  *
- * 同一段只能有一个特效（一个对象不能被两个着色器同时处理）：
- * - 区间互相包含 → 取更窄的（内层自己处理，外层负责剩下的部分）
- * - 只是相交、谁都不包含谁 → `exclusive` 的那个吞掉交集，否则取后声明的
+ * 规则对应 context 的渲染语义：
+ *
+ * - 区间完全相同 → 链并进已有节点（先后 = 声明顺序）；
+ * - 一层包住另一层 → 嵌进去：内层只处理自己那段 z，输出交给外层继续处理；
+ * - 区间包住几个已有的兄弟 → 那几个兄弟改挂到新区间下面；
+ * - 相交但互不包含 → 非法组合，丢掉新区间（调用方计数并显示）。
+ *
+ * 调用方保证 `children` 按 `from` 升序、兄弟之间互不相交。
  */
-function pickWindow(windows: EffectWindow[], from: number, to: number): EffectWindow | null {
-    const candidates = windows.filter(window => window.from <= from && window.to >= to);
-    if (candidates.length === 0) return null;
-    if (candidates.length === 1) return candidates[0]!;
-
-    const swallowing = candidates.filter(window =>
-        window.exclusive
-        && candidates.some(other => other !== window && !(other.from >= window.from && other.to <= window.to)));
-    if (swallowing.length > 0) {
-        return swallowing.reduce((a, b) => (b.order > a.order ? b : a));
+function insertEffectRange(root: EffectRange, range: EffectRange): boolean {
+    // 同区间（根区间也算）：并链
+    if (root.from === range.from && root.to === range.to) {
+        root.chain.push(...range.chain);
+        return true;
     }
-    return candidates.reduce((a, b) => {
-        const widthA = a.to - a.from;
-        const widthB = b.to - b.from;
-        if (widthB !== widthA) return widthB < widthA ? b : a;
-        return b.order > a.order ? b : a;
-    });
-}
 
-/**
- * 把 `[GPU_Z_BASE, GPU_Z_OVERLAY)` 按各特效的范围切成互不重叠的小段，
- * 每段带上负责它的特效（没有则为 `null`）。
- */
-function splitZ(windows: EffectWindow[]): { from: number; to: number; window: EffectWindow | null }[] {
-    const boundaries = new Set<number>([GPU_Z_BASE, GPU_Z_OVERLAY]);
-    for (const window of windows) {
-        if (window.from > GPU_Z_BASE && window.from < GPU_Z_OVERLAY) boundaries.add(window.from);
-        if (window.to > GPU_Z_BASE && window.to < GPU_Z_OVERLAY) boundaries.add(window.to);
+    // 找到能容纳它的最深的区间
+    let node = root;
+    for (;;) {
+        const child = node.children?.find(item =>
+            item.from <= range.from && range.to <= item.to
+            && !(item.from === range.from && item.to === range.to));
+        if (!child) break;
+        node = child;
     }
-    const sorted = [...boundaries].sort((a, b) => a - b);
-    const segments: { from: number; to: number; window: EffectWindow | null }[] = [];
-    for (let i = 0; i < sorted.length - 1; i++) {
-        const from = sorted[i]!;
-        const to = sorted[i + 1]!;
-        if (!(to > from)) continue;
-        segments.push({ from, to, window: pickWindow(windows, from, to) });
-    }
-    return segments;
-}
 
-/** 两条链是不是同一串请求（按对象身份比，够用且便宜） */
-function sameChain(a: readonly EffectRequest[], b: readonly EffectRequest[]) {
-    return a.length === b.length && a.every((item, i) => item === b[i]);
+    const children = node.children ?? (node.children = []);
+    const swallowed: EffectRange[] = [];
+    for (const child of children) {
+        if (child.to <= range.from || child.from >= range.to) continue;          // 不相交
+        if (child.from === range.from && child.to === range.to) {
+            child.chain.push(...range.chain);                                   // 同区间：并链
+            return true;
+        }
+        if (range.from <= child.from && child.to <= range.to) {
+            swallowed.push(child);                                              // 新区间包住它
+            continue;
+        }
+        return false;                                                           // 相交但互不包含
+    }
+
+    if (swallowed.length > 0) {
+        node.children = children.filter(child => !swallowed.includes(child));
+        range.children = [...swallowed, ...(range.children ?? [])];
+    }
+    node.children!.push(range);
+    node.children!.sort((a, b) => a.from - b.from);
+    return true;
 }
 
 /** `blur` 展开成水平 + 垂直两趟（我们的特效链天然支持） */
@@ -1895,6 +1899,8 @@ export class Player extends EventTarget {
     lastDrawCalls: number = 0;
     /** 上一帧跑过的特效着色器趟数（blur 这种两趟的算 2） */
     lastEffectCount: number = 0;
+    /** 最近一次组树时丢掉的特效数（区间相交但互不包含，正常应为 0） */
+    lastInvalidEffectCount: number = 0;
     /** 最近一个统计窗口内平均每帧的 draw call 数，显示用 */
     averageDrawCalls: number = 0;
     private drawCallsInWindow: number = 0;
@@ -2451,6 +2457,18 @@ export class Player extends EventTarget {
                 canvas.width - 36,
                 8
             );
+
+            // 非法特效：区间相交但互不包含，这种请求会被丢掉。正常谱面为 0，
+            // 出现了才提示，平时不占地方
+            if (this.lastInvalidEffectCount > 0) {
+                hud.fillStyle = "#f66";
+                hud.fillText(
+                    `${this.lastInvalidEffectCount} invalid fx`,
+                    canvas.width - 36,
+                    34
+                );
+                hud.fillStyle = "#ddd";
+            }
         }
 
         // 正下方：时间码
@@ -2755,8 +2773,9 @@ export class Player extends EventTarget {
             const videoNode = chart.video.name.getNodeAt(renderingBeats);
             const video = videoNode.value;
             const videoScale = videoNode.scale;
-            const dim = chart.video.dim.getValueAt(renderingBeats);
-            const alpha = chart.video.alpha.getValueAt(renderingBeats);
+            // alpha/dim 是**视频段局部时间**的序列，走节点上的求值接口
+            const dim = videoNode.evalDim(renderingBeats);
+            const alpha = videoNode.evalAlpha(renderingBeats);
             const name = video.trim();
             if (name === "" || !this.videoMapping.has(name)) {
                 return;
@@ -3147,6 +3166,8 @@ export class Player extends EventTarget {
     }
     renderLine(judgeLine: JudgeLine, beats: number, seconds: number) {
         const context = this.context;
+        // PZP 的 zIndex：设置了就把这条线画到那一层（覆盖 zOrder）；调用方已经 save/restore
+        this.setDrawZ(context, judgeLine.zIndex);
         const respack = this.respack;
         const timeCalculator = this.chart.timeCalculator;
         const alpha = judgeLine.alpha;
@@ -3465,6 +3486,7 @@ export class Player extends EventTarget {
                 const {x, y} = new Coordinate(posX, yo).mul(hitEffectNoFollows ? this.calculateLineMatrix(line, beats) : matrix);
                 // console.log("he", x, y);
                 const he = note.tintHitEffects;
+                this.setDrawZ(hitContext, note.zIndexHitEffects ?? HIT_EFFECT_LAYER);
                 respack.hitDrawer(hitContext, x, y, heSize, renderingTime - timeCalculator.toSeconds(beats), he)
             }
 
@@ -3518,6 +3540,7 @@ export class Player extends EventTarget {
                 while (beatsToRender >= Math.max(startBeats, TC.toBeats(note.startTime))) {
                     const {x, y} = new Coordinate(posX, yo).mul(hitEffectNoFollows ? this.calculateLineMatrix(line, beatsToRender) : matrix);
                     const tintHE = note.tintHitEffects;
+                    this.setDrawZ(hitContext, note.zIndexHitEffects ?? HIT_EFFECT_LAYER);
                     respack.hitDrawer(hitContext, x, y, heSize, renderingTime - timeCalculator.toSeconds(beatsToRender), tintHE);
                     beatsToRender -= HOLD_HE_INTERVAL;
                 }
@@ -3616,6 +3639,8 @@ export class Player extends EventTarget {
         const half = size / 2;
         const opac = note.alpha < 255
         context.save();
+        // PZP 的 zIndex：设置了就画到那一层，没设置就用音符类型对应的默认层
+        this.setDrawZ(context, note.zIndex);
         if (!note.above) {
             context.scale(1, -1);
         }
@@ -3758,9 +3783,13 @@ export class Player extends EventTarget {
      *   并夹到 `[0, GPU_Z_UI)`，不会伸进覆盖层；
      * - 都没有 → `[0, GPU_Z_UI)`，谱面自己的 UI 不受影响。
      *
-     * 同一时刻可能有多个特效的范围交叠，这里把 Z 轴切成互不重叠的小段，
-     * 每段只跑一条链（一个对象不会被两个着色器同时处理）；global 链追加在每段末尾，
-     * 相当于最后再整屏过一遍。
+     * 同一时刻可能有多个特效的范围交叠，这里**把区间组装成一棵树**再交给
+     * context（一帧只传一个根区间，context 不碰嵌套关系）：
+     *
+     * - 根区间是 `[0, GPU_Z_OVERLAY)` 上的 no-op，普通特效作为子树挂进去；
+     * - global 特效就是根的 `chain`，包住所有窗口，最后整块跑一遍；
+     * - 一层包住另一层 → 嵌进去，内层只处理自己那段 z，结果交给外层继续处理；
+     * - 相交但互不包含 → 非法组合，丢掉其中一个并计数（右上角显示）。
      *
      * 每帧调用一次即可（内部会先清掉上一帧的设置）。
      */
@@ -3770,6 +3799,7 @@ export class Player extends EventTarget {
 
         gpu.clearEffects();
         gpu.time = this.renderingTime;
+        this.lastInvalidEffectCount = 0;
 
         const effects = this.chart.getActiveEffects(beats);
         if (effects.length === 0) return;
@@ -3778,8 +3808,7 @@ export class Player extends EventTarget {
         const globalChain: EffectRequest[] = [];
         const missing: string[] = [];
 
-        for (let i = 0; i < effects.length; i++) {
-            const effect = effects[i]!;
+        for (const effect of effects) {
             // 谱面自己写了 progress 就以谱面为准（spread 在后面覆盖），没写才用按区间算的
             const uniforms = { progress: effectProgress(effect, beats), ...effect.evalVars(beats) };
             const chain = EFFECT_CHAINS[effect.value]?.(uniforms) ?? [{ shader: effect.value, uniforms }];
@@ -3799,7 +3828,7 @@ export class Player extends EventTarget {
             const to = Math.min(range ? GPU_Z_OVERLAY : GPU_Z_UI, range ? range.maxZIndex : GPU_Z_UI);
             // 整段都在覆盖层上就直接忽略
             if (!(to > from)) continue;
-            windows.push({ from, to, exclusive: range?.exclusive === true, chain, order: i });
+            windows.push({ from, to, exclusive: range?.exclusive === true, chain });
         }
 
         for (const name of missing) {
@@ -3810,21 +3839,37 @@ export class Player extends EventTarget {
                 + "（自定义着色器请通过 receive() 的 shaderFetcher 或 addEffectShader() 注册）");
         }
 
-        // 相邻且链相同的段合并，少开几趟 pass
-        const applied: { from: number; to: number; chain: EffectRequest[] }[] = [];
-        for (const segment of splitZ(windows)) {
-            const chain = segment.window ? [...segment.window.chain, ...globalChain] : globalChain;
-            if (chain.length === 0) continue;
-            const last = applied[applied.length - 1];
-            if (last && last.to === segment.from && sameChain(last.chain, chain)) {
-                last.to = segment.to;
-            } else {
-                applied.push({ from: segment.from, to: segment.to, chain });
-            }
+        // 根区间：整条 z 轴、本体是 no-op，普通特效都作为子树挂进去。
+        // global 特效就是根自己的链 —— 它包住所有窗口，自然最后整块跑一遍
+        const root: EffectRange = { from: GPU_Z_BASE, to: GPU_Z_OVERLAY, chain: [], children: [] };
+
+        // exclusive 的先插，非法相交时它留下；其余按声明顺序（sort 是稳定的），先写的留下
+        windows.sort((a, b) => Number(b.exclusive) - Number(a.exclusive));
+
+        let dropped = 0;
+        for (const window of windows) {
+            if (!insertEffectRange(root, window)) dropped++;
         }
-        for (const range of applied) {
-            gpu.setEffect(range.from, range.to, range.chain);
-        }
+        root.chain.push(...globalChain);
+        this.lastInvalidEffectCount = dropped;
+
+        // 全是空区间 / 全被丢掉时别让 context 白开一轮离屏渲染
+        if (root.chain.length === 0 && root.children!.length === 0) return;
+        gpu.setEffect(root);
+    }
+
+    /**
+     * 临时给接下来的绘制指定 z（PZP 的 `zIndex` / `zIndexHitEffects`）。
+     *
+     * 只有 GPU 模式有 z 的概念：实例自带 z，`flush()` 时统一按 z 排序，所以
+     * `zIndex` 能把对象插到任意两层之间（比如 3.5）。Canvas 2D 是按图层画布
+     * 的固定顺序合成的，这里直接忽略，保持原来的层序。
+     *
+     * `z` 为 `undefined` 时什么都不做 —— 调用方直接传 `note.zIndex` 即可保留默认层。
+     */
+    setDrawZ(context: PlayContext2D, z: number | undefined) {
+        if (!this.gpu || z === undefined) return;
+        (context as unknown as { z: number }).z = z;
     }
 
     private update() {
