@@ -14,17 +14,45 @@ import {
     NoteNode,
     NoteType,
     TC,
-    NNNodeLike
+    NNNodeLike,
+    type TimeT,
+    type EffectStartNode,
+    Op,
+    VideoScale
 } from "kipphi";
+
+import { Tinter } from "./tinter";
 import { drawLine, innerProduct, rgb, rgba } from "./util";
 import { Coordinate, identity, Matrix33 } from "./matrix";
 import { drawNthFrame, Images } from "./image";
 import { type Vector } from "./util";
-import { NOTE_HEIGHT, NOTE_WIDTH } from "./constants";
+import { NOTE_HEIGHT, NOTE_WIDTH, PLAY_HOLD_TAIL } from "./constants";
+
+
 import type { Respack } from "./respack";
 import "./polyfill";
-import { Canvas, type CanvasRenderingContext2D, type Image, type ImageData, Path2D } from "skia-canvas";
+import type { VideoFrameSource } from "./video";
+
+import { Canvas, type CanvasRenderingContext2D, type Image, type ImageData } from "skia-canvas";
 import { AudioProcessor } from "./audioProcessor";
+
+
+/**
+ * 绘图上下文：
+ * - 浏览器：`LayerContext2D`（GPU 图层，合批 + 实例化绘制）
+ * - Node：skia-canvas 的 `CanvasRenderingContext2D`
+ */
+type PlayContext2D = CanvasRenderingContext2D
+
+    ;
+
+/**
+ * GPU 上下文的类型。
+ * 浏览器端就是 `AnyGPUContext2D`；Node 端没有 GPU 后端，占用一个 any 占位，
+ * 这样共享代码里的 `this.gpu` 在浏览器端仍然是有类型的。
+ */
+
+type GPUContext2D = any;
 
 const HOLD_HE_SPEED = 2;
 const HOLD_HE_INTERVAL = 1 / HOLD_HE_SPEED;
@@ -40,6 +68,9 @@ declare module "kipphi" {
         transformedX: number;
         transformedY: number;
         optimized: boolean;
+        color: [number, number, number];
+        scaleX: number;
+        scaleY: number;
     }
 }
 
@@ -54,21 +85,14 @@ const RENDER_SCOPE = 1000;
 
 const COMBO_TEXT = "KIPPHI";
 
-
-const CURVE_NODE_PATH = new Path2D();
-
-CURVE_NODE_PATH.moveTo(-5, -5);
-CURVE_NODE_PATH.lineTo(-5, 5);
-CURVE_NODE_PATH.lineTo(5, 5);
-CURVE_NODE_PATH.lineTo(5, -5);
-CURVE_NODE_PATH.lineTo(0, -14);
-CURVE_NODE_PATH.closePath();
+const CURVE_NODE_SHAPE: [number, number][] = [[-5, -5], [-5, 5], [5, 5], [5, -5], [0, -14]];
 
 const STANDARD_WIDTH =  1350;
 const STANDARD_HEIGHT = 900;
 const BASE_LINE_LENGTH = 4050;
 const getVector = (theta: number): [Vector, Vector] => [[Math.cos(theta), Math.sin(theta)], [-Math.sin(theta), Math.cos(theta)]]
 type HEX = number;
+
 
 type HTMLCanvasElement = Canvas;
 type OffscreenCanvas = Canvas;
@@ -80,14 +104,191 @@ type OffscreenCanvasRenderingContext2D = CanvasRenderingContext2D;
 const __IS_BROWSER = false;
 const createImageBitmap = async <T>(img: T) => img;
 
+const HOLD_LAYER = 3;
+const DRAG_LAYER = 4;
+const TAP_LAYER = 5;
+const FLICK_LAYER = 6;
+const HIT_EFFECT_LAYER = 7;
+const TEXTURE_BOUNDS_LAYER = 8;
+const NOTE_TYPE_LAYER_MAP = [null, TAP_LAYER, HOLD_LAYER, FLICK_LAYER, DRAG_LAYER]
+/**
+ * GPU 模式：图层下标直接当 z 用。
+ * 0 是底图/判定线，3~8 是音符层，9 是谱面自己的 UI（combo/进度条/曲名/线号/曲线），
+ * 10 是只放帧率和时间的覆盖层 —— 它永远不进特效区间。
+ */
+const GPU_Z_BASE = 0;
+const CHART_UI_LAYER = 9;
+const GPU_Z_UI = CHART_UI_LAYER;
+const GPU_Z_OVERLAY = 10;
+const GPU_Z_MAX = 11;
+const NO_LAYER_INDICES = [HOLD_LAYER, DRAG_LAYER, TAP_LAYER, FLICK_LAYER, HIT_EFFECT_LAYER, TEXTURE_BOUNDS_LAYER, CHART_UI_LAYER];
+
+
+
+/** kipphi 的操作列表（`Op.OperationList`），编辑器的资源变更就是从它发出来的 */
+type OperationList = Op.OperationList;
+
+/** 渲染后端优先级 */
+export type RendererPreference = "auto" | "webgpu" | "webgl1" | "canvas2d";
+
+/**
+ * 调试覆盖层要画哪几块，按位组合，赋给 {@linkcode Player.showStats}
+ *
+ * ```ts
+ * player.showStats = StatsOverlay.Time;                              // 只要正下方的时码
+ * player.showStats = StatsOverlay.Time | StatsOverlay.Details;       // 再加一行纹理/后端
+ * player.showStats = StatsOverlay.None;                              // 关掉
+ * ```
+ */
+export const StatsOverlay = {
+    /** 什么都不画 */
+    None: 0,
+    /** 正下方：时间 + 拍数 */
+    Time: 1,
+    /** 左上第一行：帧率，以及平均 / 最大帧时间 */
+    Timing: 2,
+    /** 右上：纹理数 / 绘制调用 / 着色器趟数 / 后端名 */
+    Details: 4,
+    /** 全开（默认） */
+    All: 7,
+} as const;
+
+/**
+ * 建播放器时的选项
+ *
+ * 这里**只放「副作用大、而且整个生命周期都不会变」的东西**：选哪个渲染后端、
+ * 要不要每帧等视频解码之类。它们会落到 `Player` 上并被标成 `readonly` ——
+ * 想换就得重建播放器。
+ *
+ * 反过来，那种改一下只是「下次渲染时多画一行 / 少画一行」的开关
+ * （比如 {@linkcode Player.showStats}）**不该进来**，直接当普通属性赋值就好。
+ */
+export interface PlayerOptions {
+    /**
+     * 渲染后端优先级：
+     * - `auto`（默认）：WebGPU → WebGL 1 → Canvas 2D
+     * - `webgpu`：明确想要 WebGPU（拿不到时同样会往后退）
+     * - `webgl1`：优先 WebGL 1，不行再退 Canvas 2D
+     * - `canvas2d`：只用 Canvas 2D
+     */
+    renderer?: RendererPreference;
+    /** 复用外部创建好的 GPUDevice（仅 WebGPU 有效） */
+    device?: unknown;
+    /** GPU 图层的 z 范围，默认 `[0, 10]` */
+    zRange?: [number, number];
+    /**
+     * 播放时是否**严格等背景视频解码**，默认 `false`
+     *
+     * 开了之后播放循环每帧先 `await prepareVideo()` 再画。代价很直接：
+     * 拖进度条、暂停后逐帧看的时候，位置一直在变，解码永远追不上，于是每帧都要
+     * 等满预算 —— 手感会明显变迟钝（实测拖条从跟手变成一卡一卡）。
+     *
+     * 所以默认关掉：实时预播放只要「尽快画出来」就够了，视频落后半帧没人看得出来。
+     * 需要每帧都对得上（录制、导出）就走 {@linkcode Player.prepareVideo} 手动等，
+     * 录制端本来就是这么干的。
+     */
+    strictVideoSync?: boolean;
+}
+
+
+// 资源适配器：Node 端没有 GPU，不需要着色器
+export interface ResourceAdapter {
+    // 取一张贴图（名字与 chart.scanAllTextures() 里的一致）
+    texture?(name: string): Promise<ImageBitmap | null>;
+    // 取一段视频（名字与 chart.scanAllVideos() 里的一致）
+    video?(name: string): Promise<VideoFrameSource | null>;
+}
+
+/**
+ * 监听 `OperationList`，把编辑过程中新引用到的资源同步给播放器。
+ *
+ * 直接按住「会引入资源的操作类」：`onOperation` 会穿透复合操作、`UnionOperation`
+ * 和 `LazyOperation`，被 `rewrite` 合并掉的变更也会按 `do` 通知一次。
+ * 撤销时不需要做任何事——已经加载的资源不卸载。
+ */
+class ResourceSyncWatcher {
+    private readonly hooks: { klass: Op.OperationClass; listener: Op.OperationListener<Op.OperationClass> }[] = [];
+
+    constructor(
+        private readonly player: Player,
+        private readonly operations: OperationList,
+    ) { }
+
+    attach() {
+        // 判定线换纹理
+        this.hook(Op.JudgeLinePropChangeOperation, (operation, direction) => {
+            if (direction === "do" && operation.field === "texture") {
+                void this.player.loadTexture(operation.value as string);
+            }
+        });
+
+
+
+        // 视频通道换片：插入一段新值，或改某一段的值
+        const isVideoName = (sequence: unknown) => sequence !== undefined && sequence === this.player.chart?.video.name;
+        this.hook(Op.EventNodePairInsertOperation, (operation, direction) => {
+            if (direction === "do" && isVideoName(operation.sequence)) {
+                // 插入操作的 `value` 不会同步，值在节点上
+                void this.player.loadVideo(operation.node.value as unknown as string);
+            }
+        });
+        this.hook(Op.EventNodeValueChangeOperation, (operation, direction) => {
+            if (direction === "do" && isVideoName(operation.node?.parentSeq)) {
+                void this.player.loadVideo(operation.value as string);
+            }
+        });
+    }
+
+    detach() {
+        for (const { klass, listener } of this.hooks) this.operations.offOperation(klass, listener);
+        this.hooks.length = 0;
+    }
+
+    private hook<C extends Op.OperationClass>(klass: C, listener: Op.OperationListener<C>) {
+        this.operations.onOperation(klass, listener);
+        this.hooks.push({ klass, listener: listener as Op.OperationListener<Op.OperationClass> });
+    }
+}
+
+/** 结算动画用的缓动（easeOutCubic） */
+function easeOutCubic(t: number): number {
+    const inv = 1 - Math.min(Math.max(t, 0), 1);
+
+    return 1 - inv * inv * inv;
+}
+
 export class Player extends EventTarget {
     canvas: HTMLCanvasElement;
-    hitCanvas: OffscreenCanvas;
-    context: CanvasRenderingContext2D;
-    hitContext: OffscreenCanvasRenderingContext2D;
+    context: PlayContext2D;
+    /**
+     * 谱面自己的 UI 层（combo、进度条、曲名、线号、曲线）。
+     * 它属于谱面的一部分，会被非 global 的特效处理到。
+     */
+    chartUIContext: PlayContext2D;
+    /**
+     * 覆盖层，**只放帧率和时间**。
+     * GPU 模式下 z 高于所有谱面图层，因此永远不会被特效区间覆盖。
+     */
+    overlayContext: PlayContext2D;
+    /**
+     * GPU 上下文（仅浏览器）。
+     * 为 null 时退回 Canvas 2D —— Node 端恒为 null。
+     */
+    readonly gpu: GPUContext2D | null = null;
+    /** 浏览器端是否尝试走 GPU 后端，失败会自动退回 Canvas 2D */
+    static gpuEnabled = true;
+    /** 打开后在控制台输出每帧的 记录/提交 耗时，用来找卡顿 */
+    static debugTiming = false;
+    tinter: Tinter = new Tinter('line');
     chart: Chart;
-    private audioProcessor: AudioProcessor;
+
+    audioProcessor: AudioProcessor;
+
     playing: boolean;
+
+
+
+
     background: ImageBitmap;
     blurredBackground: ProcessedTexture;
     noteSize: number;
@@ -98,12 +299,14 @@ export class Player extends EventTarget {
     lastRenderingBeats: number;
 
 
-    greenLine: number = 0;
 
     currentCombo: number = 0;
     lastUncountedNNN: NNNOrTail | null = null;
     lastUncountedTailNNN: NNNOrTail | null = null;
     lastCountedBeats: number = 0;
+    /** 上一次算 combo 时的拍数：比它小 = 时间倒回去了，游标要整体重置 */
+    lastComboBeats: number = Number.NaN;
+
     showsInfo = true;
     showsLineID = false;
     showsRenderingBaseline = false;
@@ -125,30 +328,148 @@ export class Player extends EventTarget {
      */
     hitEffectNoFollows = !__IS_BROWSER;
 
+    /**
+     * 播放循环里是否严格等背景视频解码，见 {@linkcode PlayerOptions.strictVideoSync}
+     *
+     * 默认关：开着的话拖进度条会明显变迟钝。它是从 options 来的，整个生命周期固定，
+     * 所以 `readonly` —— 要改就重建播放器。
+     */
+    readonly strictVideoSync: boolean = false;
+
+    /**
+     * 调试覆盖层画哪几块，默认**全开**（{@linkcode StatsOverlay.All}）
+     *
+     * `Player` 是 **editor-first** 的：面向的是谱师，随时看得见帧率、帧时间和时间码
+     * 是日常需要，所以默认就摆出来；用不上的人自己关（`player.showStats = 0`）。
+     *
+     * 它只是渲染时几个按位判断，几乎零开销、随时能改，所以**不进 options**
+     * （见 {@linkcode PlayerOptions} 里那条约定），直接赋值：
+     *
+     * ```ts
+     * player.showStats = StatsOverlay.Time | StatsOverlay.Timing;
+     * ```
+     *
+     * 用屏幕坐标画（不跟着谱面变换）。注意它是画进画面里的，正常播放无所谓，
+     * 录制导出想要干净画面就关掉（{@linkcode recordPlayer} 会自己关）。
+     */
+    showStats: number = StatsOverlay.All;
+
+    /**
+     * 曲终结算画面，**默认关**
+     *
+     * 开着时：曲子放完 → 谱面 UI（`chart.*Attach` 那 7 个）与调试覆盖层从上下边缘飞出，
+     * 曲绘裁成 3:2 圆角矩形从左移入，判定统计 / Max Combo / 分数从右移入。
+     */
+    showsResult = false;
+
+    /** UI 控件收回用时（秒） */
+    static readonly RESULT_UI_EXIT_SECONDS = 0.5;
+
+    /** 结算界面进入用时（秒）：UI 收完之后才开始 */
+    static readonly RESULT_ENTER_SECONDS = 1.2;
+
+    /** 进入结算态之后经过的真实时间（秒） */
+    resultElapsed = 0;
+
+    /** 已经进入结算态 */
+    resultStarted = false;
+
+    /** 上一帧的真实时间，用来推进 `resultElapsed` */
+    private resultLastRealTime = 0;
+
+    /* -------------------- 真实帧率诊断 -------------------- */
+    /** 上一次采样到的 `time` 值：它每变一次，音符才挪一下 */
+    private statsLastTime = Number.NaN;
+    /** 本统计窗口内 `time` 变了几次 —— 也就是「画面实际更新了几次」 */
+    private statsTimeChanges = 0;
+    /** 本窗口内相邻帧的间隔总和（毫秒） */
+    private statsIntervalSum = 0;
+    /** 上一帧的真实时间，用来算帧间隔 */
+    private statsLastFrameRealTime = 0;
+
+    /** UI 控件收回进度 0→1 */
+    get resultUiExit(): number {
+        return easeOutCubic(Math.min(this.resultElapsed / Player.RESULT_UI_EXIT_SECONDS, 1));
+    }
+
+    /** 结算面板进入进度 0→1（等 UI 收完才开始计时） */
+    get resultEnter(): number {
+        const after = Math.max(this.resultElapsed - Player.RESULT_UI_EXIT_SECONDS, 0);
+
+        return easeOutCubic(Math.min(after / Player.RESULT_ENTER_SECONDS, 1));
+    }
+
     heightRatio: number;
 
     
     textureMapping: Map<string, ImageBitmap> = new Map();
+    videoMapping: Map<string, VideoFrameSource> = new Map();
+
+    /* ---------------------------- 资源加载 ---------------------------- */
+
+    /** 资源适配器，由 {@linkcode use} 设置 */
+    private adapter: ResourceAdapter | null = null;
+    /** 编辑操作监听，由 {@linkcode watch} 设置 */
+    private resourceWatcher: ResourceSyncWatcher | null = null;
+    private syncingResources = false;
+    private syncPending = false;
+    /** 已经提醒过的资源问题，同一个 key 只提一次 */
+    private readonly warnedResources = new Set<string>();
 
     rootMatrix: Matrix33;
     baseMatrix: Matrix33;
     ratio: number;
+
+    // 不使用无法寻路SVG滤镜的OffscreenCanvas
+    // GPU 模式下第一项为 null（不需要中间画布），第二项是 LayerContext2D
+    layers: [HTMLCanvasElement | null, PlayContext2D][] = new Array(10);
     
 
     public height: number;
 
+    /**
+     * 直接用构造函数只会得到 Canvas 2D —— 浏览器端的 GPU 后端需要 await 初始化，
+     * 而构造函数不能是异步的。请改用 `await Player.create(...)`。
+     *
+     * 这个构造函数保留下来是给 Node 渲染端（skia-canvas）和「我就是想用 2D」的场景用的。
+     */
     constructor(
         canvas: HTMLCanvasElement,
         audioProcessor: AudioProcessor,
+
         background: ImageBitmap,
-        public respack: Respack
+        public respack: Respack,
+        options: PlayerOptions & { gpu?: GPUContext2D } = {},
     ) {
         super();
         this.canvas = canvas
-        this.context = canvas.getContext("2d");
         this.audioProcessor = audioProcessor;
-        this.hitCanvas = new OffscreenCanvas(canvas.width, canvas.height);
-        this.hitContext = this.hitCanvas.getContext("2d");
+
+
+
+        if (this.gpu) {
+            // 图层直接就是 GPU 图层，按 z 排序，不再需要中间画布
+            this.context = this.gpu.createLayer(GPU_Z_BASE);
+            this.overlayContext = this.gpu.createLayer(GPU_Z_OVERLAY);
+            for (const index of NO_LAYER_INDICES) {
+                this.layers[index] = [null, this.gpu.createLayer(index)];
+            }
+            this.chartUIContext = this.layers[CHART_UI_LAYER]![1];
+            this.gpu.addShaders(BUILTIN_EFFECT_SHADERS);
+        } else {
+            this.context = canvas.getContext("2d");
+            this.overlayContext = this.context;
+            const newLayer = () => {
+                const cvs = document.createElement("canvas");
+                cvs.width = canvas.width;
+                cvs.height = canvas.height;
+                return [cvs, cvs.getContext("2d")] as [HTMLCanvasElement, CanvasRenderingContext2D];
+            }
+            for (const index of NO_LAYER_INDICES) {
+                this.layers[index] = newLayer();
+            }
+            this.chartUIContext = this.layers[CHART_UI_LAYER]![1];
+        }
         this.background = background;
 
         this.blurringRadius = 50;
@@ -159,31 +480,119 @@ export class Player extends EventTarget {
         this.noteSize = NOTE_WIDTH;
         this.noteHeight = NOTE_HEIGHT;
         this.hitEffectSize = this.noteSize * 1.3;
+
     }
+
+    /**
+     * 创建播放器的唯一推荐入口。
+     *
+     * 浏览器端按 `options.renderer` 选后端（默认 `auto`：WebGPU → WebGL 1 → Canvas 2D），
+     * 失败会自动往后退，不会抛错；Node 端固定 Canvas 2D。
+     *
+     * ```ts
+     * const player = await Player.create(canvas, audioProcessor, audio, background, respack, {
+     *     renderer: "webgl1",
+     * });
+     * ```
+     */
+    static async create(
+        canvas: HTMLCanvasElement,
+        audioProcessor: AudioProcessor,
+
+        background: ImageBitmap,
+        respack: Respack,
+        options: PlayerOptions = {},
+    ): Promise<Player> {
+
+
+        return new Player(canvas, audioProcessor, background, respack, { ...options, gpu: null });
+    }
+
     useNewAspect() {
         const canvas = this.canvas;
         const height = this.height = canvas.height / canvas.width * STANDARD_WIDTH;
         this.heightRatio = height === STANDARD_HEIGHT ? 1 : height / STANDARD_HEIGHT;
         const ratio = this.ratio = canvas.width / STANDARD_WIDTH
         this.rootMatrix = this.baseMatrix = identity.scale(ratio, ratio);
-        this.hitCanvas.height = canvas.height;
-        this.hitCanvas.width = canvas.width;
+        this.cameraRatio = this._cameraRatio; // 原地磕哒
+        if (this.gpu) this.gpu.resize(canvas.width, canvas.height);
+        for (const layer of this.layers) {
+            if (!layer || !layer[0]) continue;
+            layer[0].height = canvas.height;
+            layer[0].width = canvas.width;
+        }
     }
     override addEventListener(type: "drawn" | "play" | "pause", listener: (e: Event) => void, options?: EventListenerOptions): void {
         super.addEventListener(type, listener, options);
     }
-audioCurrentTime: number = 0;
+    /** 当前渲染后端的展示名（Node 端恒为 Canvas 2D） */
+    get rendererName(): string {
+        if (!this.gpu) return "Canvas 2D";
+        return this.gpu.kind === "webgpu" ? "WebGPU" : "WebGL 1";
+    }
+
+    audioCurrentTime: number = 0;
     playbackRate: number = 1;
+    /**
+     * 时间源平滑：把低频的 `audio.currentTime` 插值成每帧都更新的连续时间
+     *
+     * 手机上 `currentTime` 常常只有 24Hz —— rAF 跑 60/120，但音符的时间戳每 40ms
+     * 才跳一次，看起来就是「帧率很高但画面一顿一顿」。这里以音频时钟为锚点，
+     * 用 `performance.now()` 补齐两次更新之间的部分；音频一跳就重新对齐，
+     * 顺带处理 seek / 暂停 / 变速。
+     *
+     * 关掉就是原来的行为（严格跟随 `currentTime`）。
+     */
+    smoothTime = true;
+
+    /** 上一次锚定的音频时钟值 */
+    private clockAudio = Number.NaN;
+    /** 锚定时对应的真实时间 */
+    private clockReal = 0;
+    /** 平滑之后的时间（秒，还没扣 chart.offset / 加 baseOffset） */
+    private clockValue = Number.NaN;
+
+    /**
+     * 每帧开头调一次，把音频时钟插值成连续时间
+     *
+     * 只在「播放中 + 音频时钟这一帧没变」时外推，其它情况一律以音频为准，
+     * 所以不会累积漂移。
+     */
+    private updateClock(): void {
+        const audio = this.audio?.currentTime ?? 0;
+        const now = performance.now();
+
+        if (!this.smoothTime || this.offlineTime !== null || !this.playing
+            || audio !== this.clockAudio) {
+            this.clockAudio = audio;
+            this.clockReal = now;
+            this.clockValue = audio;
+
+            return;
+        }
+
+        // 插值最多领先 60ms：音频停更时别越飘越远
+        this.clockValue = audio + Math.min((now - this.clockReal) / 1000, 0.06);
+    }
+
     get time(): number {
+
         return this.audioCurrentTime - this.chart.offset / 1000 + this.baseOffset;
     }
     get beats(): number {
         return this.chart.timeCalculator.secondsToBeats(this.time)
     }
+    set renderingBeats(value: number) {
+        const renderingTime = this.chart.timeCalculator.toSeconds(value);
+        const time = renderingTime - this.renderingOffset * this.audio.playbackRate;
+        this.audio.currentTime = time + this.chart.offset / 1000 - this.baseOffset;
+    }
     get renderingBeats(): number {
+
         return this.chart.timeCalculator.secondsToBeats(this.time + this.renderingOffset * this.playbackRate)
     }
     get renderingTime(): number {
+
         return this.time + this.renderingOffset * this.playbackRate;
     }
     _blurringRadius: number = 50;
@@ -221,6 +630,7 @@ audioCurrentTime: number = 0;
      * 这是少有的一个非无状态的方法。
      * @param renderingBeats 
      */
+
     computeCombo(renderingBeats: number) {
         const {chart} = this;
         const beats = renderingBeats;
@@ -228,12 +638,16 @@ audioCurrentTime: number = 0;
         let lastUncountedTailNNN = this.lastUncountedTailNNN || chart.nnnList.head.next
         let lastCountedBeats = this.lastCountedBeats || 0;
         let combo = this.currentCombo;
-        if (!this.playing || this.time <= 1) {
+        // 时间倒回去了（拖进度条 / 重播）：游标已经跑到新位置后面，
+        // 不重置就会把"已经数过的"再叠加一遍 —— combo 和分数都会虚高
+        const rewound = Number.isFinite(this.lastComboBeats) && beats < this.lastComboBeats - 1e-6;
+        if (!this.playing || this.time <= 1 || rewound) {
             combo = 0;
             lastUncountedNNN = chart.nnnList.head.next;
             lastUncountedTailNNN = chart.nnnList.head.next;
             lastCountedBeats = 0;
         }
+        this.lastComboBeats = beats;
         const countUntil = chart.nnnList.getNodeAt(beats);
         if (!TC.lt(countUntil.startTime, lastUncountedNNN.startTime)) {
             for (let node: NNNOrTail = lastUncountedNNN; node.type !== NodeType.TAIL && node !== countUntil; node = node.next) {
@@ -282,27 +696,328 @@ audioCurrentTime: number = 0;
         this.currentCombo = combo;
     }
     private map: Map<string, JudgeLine[]>; 
+    /**
+     * 当前这一刻在放哪个背景视频
+     *
+     * @returns 视频源，以及它在**视频自己**时间轴上的位置（秒）
+     */
+    private videoAt(
+        renderingBeats: number,
+        renderingTime: number
+    ): { source: VideoFrameSource; time: number } | null {
+        const chart = this.chart;
+
+        if (!chart?.video) return null;
+
+        const node = chart.video.name.getNodeAt(renderingBeats);
+        const name = node.value?.trim();
+
+        if (!name) return null;
+
+        const source = this.videoMapping.get(name);
+
+        if (!source) return null;
+
+        return { source, time: renderingTime - chart.timeCalculator.toSeconds(TC.toBeats(node.time)) };
+    }
+
+    /**
+     * 等背景视频把 `time` 那一帧解出来
+     *
+     * 解码是异步的，而 {@linkcode render} 是同步的：不等的话那一帧只能拿到
+     * 「已经解出来的帧」，常常就是第一帧 —— 背景视频看着像卡住了。
+     *
+     * - 播放循环在 `strictVideoSync` 下每帧都会调
+     * - 录制端每帧手动调（`await player.prepareVideo()`）
+     * - 没有背景视频、或者已经解好时立刻返回，几乎不花钱
+     *
+     * @param time 谱面时间轴上的秒数，缺省当前渲染时刻
+     */
+    async prepareVideo(time: number = this.renderingTime): Promise<void> {
+        const chart = this.chart;
+
+        if (!chart) return;
+
+        const found = this.videoAt(chart.timeCalculator.secondsToBeats(time), time);
+
+        if (!found) return;
+
+        await found.source.prepare(found.time);
+    }
+
+
+
+    /**
+     * 曲终结算画面
+     *
+     * 曲绘裁成 3:2 的圆角矩形（高 70% 画布）从左侧移入；
+     * 判定统计 / Max Combo / 分数从右侧移入，压在同一个圆角矩形里（半透明）。
+     */
+    private renderResult(): void {
+        if (!this.resultStarted) return;
+
+        const hud = this.overlayContext;
+        const canvas = this.canvas;
+        const w = canvas.width;
+        const h = canvas.height;
+        const t = this.resultEnter;
+
+
+
+
+        // 准确度：分数里扣掉连击分（10_0000 * combo/物量），剩下的占 90_0000 的百分比
+        const resultAccuracy = resultTotal > 0
+            ? ((resultPerfect + 0.5 * resultGood) / resultTotal) * 100
+            : 0;
+
+        // 曲绘：3:2、高 55% 画布、偏左；圆角矩形
+        const marginX = w * 0.06;
+        const gap = w * 0.03;
+        let artW = h * 0.55 * 1.5;
+        // 右侧面板至少留 30% 宽度；画布太窄时按宽度收缩（比例仍保持 3:2）
+        const maxArtW = w - marginX * 2 - gap - w * 0.3;
+
+        if (artW > maxArtW) artW = Math.max(maxArtW, w * 0.2);
+
+        const artH = artW / 1.5;
+        const targetX = marginX;
+        const artX = -artW + (targetX + artW) * t;
+        const artY = (h - artH) / 2;
+        const cornerRadius = Math.min(artW, artH) * 0.06;
+
+        hud.save();
+        hud.setTransform(identity);
+        hud.globalAlpha = 1;
+
+        // 画面变模糊：把模糊背景整屏再铺一层压掉清晰的谱面，再蒙一层深色
+        // （跟着 UI 收回一起加深）
+        hud.globalAlpha = 0.85 * this.resultUiExit;
+        hud.drawImage(this.blurredBackground, 0, 0, w, h);
+        hud.fillStyle = "#0006";
+        hud.fillRect(0, 0, w, h);
+        hud.globalAlpha = 1;
+
+        // 源图按 3:2 居中裁切，圆角矩形贴过去
+        if (this.background) {
+            const source = this.background;
+            const srcH = Math.min(source.height, source.width / 1.5);
+            const srcW = srcH * 1.5;
+
+            drawRoundedImage(
+                hud,
+                source,
+                (source.width - srcW) / 2,
+                (source.height - srcH) / 2,
+                srcW,
+                srcH,
+                artX,
+                artY,
+                artW,
+                artH,
+                cornerRadius,
+            );
+        }
+
+        // 曲绘下沿的向内阴影：保证压在上面的曲名 / 难度看得清
+        // （离屏画布 + 线性渐变 + 圆角裁切，一次生成后缓存）
+        {
+            const shadow = getRoundedBottomShadow(artW, artH, cornerRadius);
+
+            if (shadow) hud.drawImage(shadow, artX, artY, artW, artH);
+        }
+
+        // 曲名（左下）、难度（右下）
+        hud.fillStyle = "#fff";
+        hud.textBaseline = "bottom";
+        hud.font = `${Math.round(h * 0.026)}px phigros`;
+
+        const pad = artH * 0.05;
+
+        hud.textAlign = "left";
+        hud.fillText(this.chart?.name ?? "", artX + pad, artY + artH - pad);
+
+        hud.textAlign = "right";
+        hud.fillText(this.chart?.level ?? "", artX + artW - pad, artY + artH - pad);
+
+        // 右侧面板：从右滑入，宽度由剩余空间决定
+        const panelX0 = artX + artW + gap;
+        const panelW = Math.max(w - marginX - panelX0, w * 0.18);
+        const panelX = panelX0 + (w - panelX0) * (1 - t);
+
+        // 面板也是圆角
+        hud.fillStyle = "#0009";
+        hud.beginPath();
+        hud.roundRect(panelX, artY, panelW, artH, cornerRadius);
+        hud.fill();
+
+        // 分数：最上面、最大、补齐七位
+        hud.fillStyle = "#fff";
+        hud.textAlign = "center";
+        hud.textBaseline = "top";
+        hud.font = `${Math.round(h * 0.075)}px phigros`;
+        hud.fillText(
+            resultScore.toFixed(0).padStart(7, "0"),
+            panelX + panelW / 2,
+            artY + artH * 0.12,
+        );
+
+        // Max Combo：靠左，数字在上、标签在下；准确度靠右
+        const comboY = artY + artH * 0.36;
+        const comboX = panelX + panelW * 0.08;
+
+        hud.textAlign = "left";
+        hud.font = `${Math.round(h * 0.05)}px phigros`;
+        hud.fillText(String(resultMaxCombo), comboX, comboY);
+
+        hud.font = `${Math.round(h * 0.022)}px phigros`;
+        hud.fillText("Max Combo", comboX, comboY + h * 0.055);
+
+        hud.textAlign = "right";
+        hud.font = `${Math.round(h * 0.03)}px phigros`;
+        hud.fillText(
+            `${resultAccuracy.toFixed(2)}%`,
+            panelX + panelW - panelW * 0.08,
+            comboY,
+        );
+        hud.textAlign = "center";
+
+        // 三种判定：横向排列，数字在上、名字在下
+        const judges: [string, number][] = [
+            ["Perfect", resultPerfect],
+            ["Good", resultGood],
+            ["Miss", resultMiss],
+        ];
+        const cell = panelW / judges.length;
+        const judgeY = artY + artH * 0.56;
+
+        judges.forEach(([label, value], index) => {
+            const cx = panelX + cell * (index + 0.5);
+
+            hud.font = `${Math.round(h * 0.045)}px phigros`;
+            hud.fillText(String(value), cx, judgeY);
+            hud.font = `${Math.round(h * 0.022)}px phigros`;
+            hud.fillText(label, cx, judgeY + h * 0.055);
+        });
+
+
+
+        hud.restore();
+    }
+
+    /** 画一帧（同步）。背景视频要提前用 {@linkcode prepareVideo} 等解码 */
     render() {
         if (!ENABLE_PLAYER) {
             return;
         }
-        // console.time("render")
+
+
+        // 先把音频时钟插值成连续时间，后面所有 this.time 都吃这个
+        this.updateClock();
+
+        // 曲终结算：曲子放完就进结算态，进度按真实时间推进（0.8s）
+        if (!this.showsResult) {
+            this.resultStarted = false;
+            this.resultElapsed = 0;
+            this.resultLastRealTime = 0;
+        } else {
+            const realNow = performance.now();
+
+            if (!this.resultStarted && this.chart && this.time >= this.chart.duration) {
+                this.resultStarted = true;
+                this.resultElapsed = 0;
+                this.resultLastRealTime = realNow;
+                this.pause();
+            }
+
+            if (this.resultStarted) {
+                const dt = this.resultLastRealTime
+                    ? Math.min((realNow - this.resultLastRealTime) / 1000, 0.1)
+                    : 0;
+
+                this.resultLastRealTime = realNow;
+                this.resultElapsed += dt;
+            }
+        }
+
         const context = this.context;
+        const chart = this.chart;
+        const renderingBeats = this.renderingBeats;
+        const renderingTime = this.renderingTime;
 
         const height = this.height;
         const hh = height / 2;
         context.setTransform(this.baseMatrix)
-        context.transform(1, 0, 0, 1, STANDARD_WIDTH / 2, hh);
+        context.translate(STANDARD_WIDTH / 2, hh);
         context.save();
-        const hitContext = this.hitContext;
-        hitContext.setTransform(this.rootMatrix);
-        hitContext.clearRect(0, 0, STANDARD_WIDTH, height);
-        // 虽然还要加个图片，但是如果不clear，在Node环境下，会泄漏很多内存
-        context.clearRect(STANDARD_WIDTH, -height, STANDARD_WIDTH * 2, height * 2);
+        if (!this.gpu) {
+            // GPU 模式下每帧 flush 时会自动重新开始，不需要手动清图层
+            for (const layer of this.layers) {
+                if (!layer) continue;
+                const ctx = layer[1];
+                ctx.setTransform(this.rootMatrix);
+                ctx.clearRect(0, 0, STANDARD_WIDTH, height);
+            }
+            // 虽然还要加个图片，但是如果不clear，在Node环境下，会泄漏很多内存
+            context.clearRect(-STANDARD_WIDTH, -height, STANDARD_WIDTH * 2, height * 2);
+        }
         context.drawImage(this.blurredBackground, -STANDARD_WIDTH / 2, -hh, STANDARD_WIDTH, height);
         // 涂灰色（背景变暗）
         context.fillStyle = "#0008";
-        context.fillRect(-27000, -18000, 54000, 36000)
+        context.fillRect(-27000, -18000, 54000, 36000);
+
+        // 注意这里是同步的：视频帧要在这之前用 prepareVideo() 等好
+        (() => {
+            if (!chart.video) {
+                return;
+            }
+            const tinter = this.tinter;
+            const timeCalculator = this.chart.timeCalculator;
+            const videoNode = chart.video.name.getNodeAt(renderingBeats);
+            const video = videoNode.value;
+            const videoScale = videoNode.scale;
+            // alpha/dim 是**视频段局部时间**的序列，走节点上的求值接口
+            const dim = videoNode.evalDim(renderingBeats);
+            const alpha = videoNode.evalAlpha(renderingBeats);
+            const name = video.trim();
+            if (name === "" || !this.videoMapping.has(name)) {
+                return;
+            }
+            const videoEle = this.videoMapping.get(name);
+            const videoTime = renderingTime - timeCalculator.toSeconds(TC.toBeats(videoNode.time));
+            const fr = videoEle.getFrame(videoTime);
+            if (!fr) {
+                return;
+            }
+            // 注意 save/restore 必须配对：GPU 模式下 tint 也在状态机里，
+            // 提前 return 会把 dim/alpha 泄漏到后面的判定线和音符上
+            context.save()
+            context.globalAlpha = alpha; // 不用除以255
+            tinter.setDim(context, dim);
+            const origWidth = fr.displayWidth;
+            const origHeight = fr.displayHeight;
+            switch (videoScale) {
+                case VideoScale.cropCenter:{
+                    const ratio = (origWidth / origHeight) > (STANDARD_WIDTH / height) ? (height / origHeight) : (STANDARD_WIDTH / origWidth);
+                    const h = origHeight * ratio;
+                    const w = origWidth * ratio;
+                    context.drawImage(fr, -w / 2, -h / 2, w, h);
+                    break;
+                }
+                case VideoScale.fit:{
+                    context.drawImage(fr, -STANDARD_WIDTH / 2, -height / 2, STANDARD_WIDTH, height);
+                    break;
+                }
+                case VideoScale.inside:{
+                    const ratio = (origWidth / origHeight) < (STANDARD_WIDTH / height) ? (height / origHeight) : (STANDARD_WIDTH / origWidth);
+                    const h = origHeight * ratio;
+                    const w = origWidth * ratio;
+                    context.drawImage(fr, -w / 2, -h / 2, w, h);
+                }
+            }
+            
+            context.restore()
+        })();
+
         // 画出渲染范围圆
         context.strokeStyle = "#66ccff";
         context.beginPath();
@@ -310,6 +1025,8 @@ audioCurrentTime: number = 0;
         context.stroke()
         context.restore()
 
+        // 打击特效图层在渲染中从不改变变换矩阵，而Note图层的矩阵一直与判定线的同步
+        this.layers[HIT_EFFECT_LAYER][1].setTransform(this.baseMatrix);
 
         context.save()
 
@@ -317,12 +1034,9 @@ audioCurrentTime: number = 0;
         // drawLine(context, -1350, 0, 1350, 0)
         // drawLine(context, 0, 900, 0, -900);
         context.restore();
-        const renderingBeats = this.renderingBeats;
-        const renderingTime = this.renderingTime;
 
         
         // console.log("rendering")
-        const chart = this.chart;
         const lineQueue = [...chart.judgeLines].sort((a, b) => (a.zOrder ?? 0) - (b.zOrder ?? 0));
         for (let line of this.chart.orphanLines) {
             this.precalculate(identity.translate(STANDARD_WIDTH / 2, hh).scale(1, -this.heightRatio), line, renderingBeats, renderingTime);
@@ -336,12 +1050,18 @@ audioCurrentTime: number = 0;
             context.restore();
         }
         context.save()
-        hitContext.strokeStyle = "#66ccff";
-        hitContext.lineWidth = 5;
         // drawLine(hitContext, 0, 900, 1350, 0);
-        
-        context.setTransform(this.baseMatrix);
-        context.drawImage(this.hitCanvas, 0, 0, STANDARD_WIDTH, height);
+
+
+
+        if (!this.gpu) {
+            // GPU 模式下图层各自带 z，交给 GPU 排序，不需要手动合成
+            context.resetTransform();
+            for (const layer of this.layers) {
+                if (!layer) continue;
+                context.drawImage(layer[0], 0, 0, this.canvas.width, this.canvas.height);
+            }
+        }
         context.restore()
 
         if (this.showsLineCurve) {
@@ -350,76 +1070,104 @@ audioCurrentTime: number = 0;
         if (this.showsLineID) {
             this.renderLineIDs();
         }
+
+        // 谱面自己的 UI（combo/进度条/曲名…）：归在谱面图层里，会被非 global 的特效处理到
+        const chartUI = this.chartUIContext;
         if (this.showsInfo) {
-            context.save()
-            const setTransformAndAlpha = (lineOrNull: JudgeLine | null, transform: Matrix33 = identity) => {
+            chartUI.save()
+            const setTransformAlphaScaleColor = (lineOrNull: JudgeLine | null, fill: RGB, transform: Matrix33 = identity) => {
+                // 曲终：上半屏（transform.f < 0）往上飞、下半屏往下飞，同时淡出
+                const exit = this.resultStarted ? this.resultUiExit : 0;
+                const exitY = (transform.f < 0 ? -1 : 1) * hh * 2.4 * exit;
+
                 if (!lineOrNull) {
-                    context.setTransform(this.baseMatrix.transform(transform).translate(STANDARD_WIDTH / 2, hh));
+                    chartUI.setTransform(this.baseMatrix.transform(transform).translate(STANDARD_WIDTH / 2, hh + exitY));
+                    chartUI.globalAlpha = 1 - exit;
                 } else {
-                    context.setTransform(this.baseMatrix.transform(transform).transform(lineOrNull.renderMatrix));
-                    context.scale(1, -1);
-                    context.globalAlpha = lineOrNull.alpha;
+                    chartUI.setTransform(this.baseMatrix.transform(transform).transform(lineOrNull.renderMatrix).scale(lineOrNull.scaleX, lineOrNull.scaleY));
+                    chartUI.scale(1, -1);
+                    chartUI.translate(0, exitY);
+                    chartUI.globalAlpha = (lineOrNull.alpha / 255) * (1 - exit);
+                }
+                setColor(lineOrNull, fill)
+            }
+            const setColor = (lineOrNull: JudgeLine | null, fill: RGB) => {
+                if (!lineOrNull) {
+                    chartUI.fillStyle = rgb(fill[0], fill[1], fill[2]);
+                } else {
+                    const color = lineOrNull.color;
+                    chartUI.fillStyle = rgb(fill[0] * color[0] / 255, fill[1] * color[1] / 255, fill[2] * color[2] / 255);
                 }
             }
+            // autoplay：combo / 分数按谱面推过去
             this.computeCombo(renderingBeats);
-            context.fillStyle = "#ddd"
-            context.font = "32px phigros"
-            context.textAlign = "left";
+            const WHITE = [255, 255, 255] as RGB;
+            chartUI.font = "32px phigros"
+            chartUI.textAlign = "left";
 
             const title = chart.name;
             const level = chart.level;
-            const combo = this.currentCombo;
+
+
             const hw = STANDARD_WIDTH / 2;
 
             // name
-            setTransformAndAlpha(chart.nameAttach, identity.translate(-hw + 43, hh - 34))
-            context.fillText(title, 0, 0);
+            setTransformAlphaScaleColor(chart.nameAttach, WHITE, identity.translate(-hw + 43, hh - 34))
+            chartUI.fillText(title, 0, 0);
 
             // level
-            context.textAlign = "right";
-            setTransformAndAlpha(chart.levelAttach, identity.translate(hw - 43, hh - 34))
-            context.fillText(level, 0, 0);
+            chartUI.textAlign = "right";
+            setTransformAlphaScaleColor(chart.levelAttach, WHITE, identity.translate(hw - 43, hh - 34))
+            chartUI.fillText(level, 0, 0);
 
-            context.font = "40px phigros";
+            chartUI.font = "40px phigros";
             // score
-            const score = combo / chart.maxCombo * 100_0000;
+
+
             const text = score.toFixed(0).padStart(7, "0")
-            context.textBaseline = "top";
-            setTransformAndAlpha(chart.scoreAttach, identity.translate(hw - 39, -hh + 30))
-            context.fillText(text, 0, 0);
+            chartUI.textBaseline = "top";
+            setTransformAlphaScaleColor(chart.scoreAttach, WHITE, identity.translate(hw - 39, -hh + 30))
+            chartUI.fillText(text, 0, 0);
 
             // pause
-            setTransformAndAlpha(chart.pauseAttach, identity.translate(-hw + 39, -hh + 30))
-            context.fillRect(0, 2, 8, 30)
-            context.fillRect(16, 2, 8, 30)
+            setTransformAlphaScaleColor(chart.pauseAttach, WHITE, identity.translate(-hw + 39, -hh + 30))
+            chartUI.fillRect(0, 2, 8, 30)
+            chartUI.fillRect(16, 2, 8, 30)
+
 
             // bar
             const progress = this.time / chart.duration;
             const barWidth = progress * STANDARD_WIDTH;
-            setTransformAndAlpha(chart.barAttach, identity.translate(-hw, -hh));
-            context.fillStyle = "#aaa"
-            context.fillRect(0, 0, barWidth, 8)
-            context.fillStyle = "#fff"
+            setTransformAlphaScaleColor(chart.barAttach, [170, 170, 170], identity.translate(-hw, -hh));
+            chartUI.fillRect(0, 0, barWidth, 8)
+            chartUI.fillStyle = "#fff"
 
-            context.fillRect(barWidth, 0, 2, 8)
+            chartUI.fillRect(barWidth, 0, 2, 8)
 
             if (combo >= 3) { // combo(number)
-                context.textAlign = "center";
-                context.textBaseline = "alphabetic";
-                
-                context.font = "64px phigros"
-                setTransformAndAlpha(chart.combonumberAttach, identity.translate(0, -hh + 50))
-                context.fillText(combo.toString(), 0, 20);
+                chartUI.textAlign = "center";
+                chartUI.textBaseline = "alphabetic";
 
-                context.font = "24px phigros";
-                setTransformAndAlpha(chart.comboAttach, identity.translate(0, -hh + 95))
-                context.fillText(COMBO_TEXT, 0, 0);
+                chartUI.font = "64px phigros"
+                setTransformAlphaScaleColor(chart.combonumberAttach, WHITE, identity.translate(0, -hh + 50))
+                chartUI.fillText(combo.toString(), 0, 20);
 
+                chartUI.font = "24px phigros";
+                setTransformAlphaScaleColor(chart.comboAttach, WHITE, identity.translate(0, -hh + 95))
+                chartUI.fillText(COMBO_TEXT, 0, 0);
 
             }
-            context.restore();
+            chartUI.restore();
         }
-        context.setTransform(this.baseMatrix);
+        // 真正的覆盖层：只放帧率和时间，z 高于所有谱面图层，永远不受特效影响
+
+
+        // 曲终结算（默认关，`showsResult` 打开才画）
+        if (this.showsResult) this.renderResult();
+
+
+
+
 
         this.dispatchEvent(new Event("drawn"));
 
@@ -459,13 +1207,21 @@ audioCurrentTime: number = 0;
                 map.set(k, [judgeLine]);
             }
         }
-        const myMatrix = judgeLine.rotatesWithFather ? matrix.translate(x, y).rotate(-theta).scale(1, ratio) : identity.translate(transformedX, transformedY).scale(1, -1).rotate(-theta).scale(1, ratio);
+        const renderMatrix = judgeLine.rotatesWithFather
+            ? matrix
+                .translate(x, y)
+                .rotate(-theta)
+            : identity
+                .translate(transformedX, transformedY)
+                .scale(1, -1)
+                .rotate(-theta);
         //console.log( judgeLine.id, transformedX, transformedY, matrix)
         // Cache a matrix
-        judgeLine.renderMatrix = myMatrix.scale(1, 1 / ratio);
+        judgeLine.renderMatrix = renderMatrix;
+        const forChildren = renderMatrix.scale(1, ratio);
         if (judgeLine.children.size !== 0) {
             for (let line of judgeLine.children) {
-                this.precalculate(myMatrix, line, beats, seconds);
+                this.precalculate(forChildren, line, beats, seconds);
             }
         }
     }
@@ -500,10 +1256,12 @@ audioCurrentTime: number = 0;
         }
     }
     renderLineCurve(beats: number) {
-        const context = this.context;
+        // 属于谱面 UI，跟着谱面一起被特效处理
+        const context = this.chartUIContext;
         const timeCalculator = this.chart.timeCalculator;
         const curveFPS = this.curveFPS;
-        const line = this.chart.judgeLines[this.greenLine];
+
+
         const curveMinDuration = this.curveMinDuration;
         // const beatss: number[] = [];
         // const beatss2: number[] = [];
@@ -543,16 +1301,23 @@ audioCurrentTime: number = 0;
             const matrix = this.calculateLineMatrix(line, secs, true);
             context.setTransform(this.baseMatrix.transform(matrix));
             context.fillStyle = `hsl(${i / frames * 360}, 100%, 50%)`;
-            context.fill(CURVE_NODE_PATH);
+            context.beginPath();
+            context.moveTo(CURVE_NODE_SHAPE[0][0], CURVE_NODE_SHAPE[0][1]);
+            for (let p = 1; p < CURVE_NODE_SHAPE.length; p++) {
+                context.lineTo(CURVE_NODE_SHAPE[p][0], CURVE_NODE_SHAPE[p][1]);
+            }
+            context.closePath();
+            context.fill();
         }
         context.restore();
     }
     renderLineIDs() {
-        const context = this.context;
+        const context = this.chartUIContext;
         const map = this.map;
         context.save();
         context.setTransform(this.baseMatrix);
         context.font = "30px phigros"
+        context.fillStyle = "white";
         for (const [_, lines] of map) {
             const x = lines[0].transformedX;
             const y = lines[0].transformedY;
@@ -576,6 +1341,8 @@ audioCurrentTime: number = 0;
     }
     renderLine(judgeLine: JudgeLine, beats: number, seconds: number) {
         const context = this.context;
+        // PZP 的 zIndex：设置了就把这条线画到那一层（覆盖 zOrder）；调用方已经 save/restore
+        this.setDrawZ(context, judgeLine.zIndex);
         const respack = this.respack;
         const timeCalculator = this.chart.timeCalculator;
         const alpha = judgeLine.alpha;
@@ -583,13 +1350,19 @@ audioCurrentTime: number = 0;
         const myMatrix = judgeLine.renderMatrix;
         const transformedX = judgeLine.transformedX;
         const transformedY = judgeLine.transformedY;
-        context.setTransform(this.baseMatrix.transform(myMatrix)/*.scale(1 / this.widthRatio, 1)*/);
-
-
+        const mat = this.baseMatrix.transform(myMatrix).scale(1, -1)
+        context.setTransform(mat);
+        this.layers[HOLD_LAYER][1].setTransform(mat);
+        this.layers[DRAG_LAYER][1].setTransform(mat);
+        this.layers[TAP_LAYER][1].setTransform(mat);
+        this.layers[FLICK_LAYER][1].setTransform(mat);
+        this.layers[TEXTURE_BOUNDS_LAYER][1].setTransform(mat);
 
         // Draw Line
         const scaleX = judgeLine.extendedLayer.scaleX.getValueAtBySecs(beats, seconds, timeCalculator);
         const scaleY = judgeLine.extendedLayer.scaleY.getValueAtBySecs(beats, seconds, timeCalculator);
+        judgeLine.scaleX = scaleX;
+        judgeLine.scaleY = scaleY;
         const anchor = judgeLine.anchor;
         // console.log(scaleX, scaleY, anchor)
 
@@ -597,15 +1370,15 @@ audioCurrentTime: number = 0;
         if (textureName !== "line.png" && !this.textureMapping.get(textureName)) {
             textureName = "line.png";
         }
-        context.scale(1, -1);
 
         const hasText = !!judgeLine.extendedLayer.text;
         const hasUIAttached = judgeLine.hasAttachUI;
 
-        if (hasText) {
+        if (hasText && alpha > 0) {
             const textContent = judgeLine.extendedLayer.text.getValueAtBySecs(beats, seconds, timeCalculator) as string;
             context.save();
             context.fillStyle = rgba(...judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [255, 255, 255], alpha);
+            context.globalAlpha = alpha / 255;
             context.font = "54px phigros";
             context.scale(scaleX, scaleY);
             context.textAlign = "center";
@@ -613,36 +1386,61 @@ audioCurrentTime: number = 0;
             const metrics = context.measureText(textContent);
             const height = metrics.actualBoundingBoxAscent + metrics.actualBoundingBoxDescent;
             const width = metrics.width;
-            context.fillText(textContent, width * (anchor[0] - 0.5), height * (anchor[1] - 0.5));
+            context.fillText(textContent, width * (-anchor[0] + 0.5), height * (anchor[1] - 0.5));
             context.restore();
         }
-        if (!hasText && !hasUIAttached) {
+        if (!hasText && !hasUIAttached && alpha > 0) {
             if (textureName === "line.png") {
-                const lineColor: RGB = judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [200, 200, 120];
-                context.fillStyle = rgba(...(this.greenLine === judgeLine.id ? ([100, 255, 100] as RGB) : lineColor), alpha / 255)
+                const lineColor: RGB = judgeLine.color = this.lineRenderColor(
+                    judgeLine,
+                    judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [200, 200, 120],
+                );
+                context.fillStyle = rgba(...lineColor, alpha / 255)
                 const scaledWidth = BASE_LINE_LENGTH * scaleX;
                 const scaledHeight = LINE_WIDTH * scaleY;
                 context.fillRect(-scaledWidth * anchor[0], -scaledHeight * anchor[1], scaledWidth, scaledHeight)
                 // Fixes #1 on "kipphiApparatusLegacy"
             } else {
-                const lineColor: RGB = judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [255, 255, 255];
+                context.save();
+                context.scale(scaleX, scaleY);
+                this.renderedTextures++;
+                const lineColor: RGB = this.lineRenderColor(
+                    judgeLine,
+                    judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [255, 255, 255],
+                );
                 context.globalAlpha = alpha / 255;
                 const bitmap = this.textureMapping.get(textureName);
                 let texture: ImageBitmap | OffscreenCanvas = bitmap;
-                if (lineColor.some(x => x !== 255)) {
-                    texture = this.tintLineTexture(bitmap, lineColor);
-                }
+                // if (lineColor.some(x => x !== 255)) {
+                //     texture = this.tintLineTexture(bitmap, lineColor);
+                // }
                 const width = bitmap.width;
                 const height = bitmap.height;
-                const scaledWidth = width * scaleX;
-                const scaledHeight = height * scaleY;
+                this.tinter.setTint(context, lineColor);
                 context.drawImage(texture,
-                    -scaledWidth * anchor[0], -scaledHeight * anchor[1], scaledWidth, scaledHeight)
-                context.globalAlpha = 1;
+                    -width * anchor[0], -height * anchor[1], width, height);
+
+
+                    const context = this.layers[TEXTURE_BOUNDS_LAYER][1];
+
+
+                    context.lineWidth = 3;
+                    context.setLineDash([20, 10, 5, 10]);
+                    context.strokeRect(-width * anchor[0] * scaleX, -height * anchor[1] * scaleY, width * scaleX, height * scaleY);
+                    context.setLineDash([10, 35])
+                    drawLine(context, 0, 0, width * -anchor[0] * scaleX, height * -anchor[1] * scaleY)
+                    drawLine(context, 0, 0, width * -anchor[0] * scaleX, height * (1-anchor[1]) * scaleY)
+                    drawLine(context, 0, 0, width * (1-anchor[0]) * scaleX, height * -anchor[1] * scaleY)
+                    drawLine(context, 0, 0, width * (1-anchor[0]) * scaleX, height * (1-anchor[1]) * scaleY)
+                }
+                context.restore();
             }
+        } else if (hasUIAttached) {
+            judgeLine.color = judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [255, 255, 255];
         }
 
         // Draw Anchor
+
 
         // if (this.showsLineID) {
         //     context.save();
@@ -718,7 +1516,6 @@ audioCurrentTime: number = 0;
             for (const [_, list] of trees) {
                 const speedVal: number = list.speed;
                 if (DRAWS_NOTES && alpha >= 0) {
-                    // debugger
                     // 渲染音符
                     // console.time("computeTimeRange")
                     const [startY, endY] = getYs(list.medianYOffset)
@@ -727,6 +1524,8 @@ audioCurrentTime: number = 0;
                     }
                     const timeRanges = speedVal !== 0 ? judgeLine.computeTimeRange(beats, timeCalculator, startY / speedVal, endY / speedVal) : [[0, Infinity] as [number, number]];
                     list.timeRanges = timeRanges;
+
+                    let lastTime: TimeT = [-1, 0, 0];
                     
                     // console.timeEnd("computeTimeRange");
                     // console.time("Rendering notes");
@@ -738,18 +1537,23 @@ audioCurrentTime: number = 0;
                         // drawScope(judgeLine.getStackedIntegral(end, timeCalculator))
                         
                         let noteNode: NNOrTail = list.getNodeAt(start, true);
+                        while (noteNode.type !== NodeType.TAIL
+                            && !TC.gt(noteNode.startTime, lastTime)) {
+                            noteNode = noteNode.next;
+                        }
                         // console.log(noteNode)
                         let startBeats: number;
                         // console.log(noteNode, end, start);
                         
                         while (!(noteNode.type === NodeType.TAIL)
-                            && (startBeats = TC.toBeats(noteNode.startTime)) < end
+                            && (startBeats = TC.toBeats(noteNode.startTime)) <= end
                         ) {
                             // 判断是否为多押
                             const isChord = noteNode.notes.length > 1
                                 || noteNode.totalNode.noteNodes.some(node => node !== noteNode && node.notes.length)
                                 || noteNode.totalNode.holdNodes.some(node => node !== noteNode && node.notes.length);
                             this.renderSameTimeNotes(noteNode, isChord, judgeLine, judgeLineCover, timeCalculator, beats);
+                            lastTime = noteNode.startTime;
                             noteNode = noteNode.next;
                         }
                         
@@ -760,9 +1564,9 @@ audioCurrentTime: number = 0;
                 // 打击特效
                 if (beats > 0) {
                     if (list instanceof HNList) {
-                        this.renderHoldHitEffects(myMatrix, list, beats, hitRenderLimitBeats, beats, timeCalculator)
-                    } else {
-                        this.renderHitEffects(myMatrix, list, hitRenderLimitBeats, beats, timeCalculator)
+                        // 可玩模式下打击特效由 playDrawHits 按判定结果画，
+                        // 不再让 autoplay 按「过了就算命中」给每个音符铺一遍
+
                     }
                 }
                 // console.timeEnd("Rendering hit effects");
@@ -771,7 +1575,10 @@ audioCurrentTime: number = 0;
 
         }
 
-        this.playSounds();
+        // 自动播放的打击音只留在 autoplay 构建里：
+        // 可玩构建由判定驱动（playTick 里按判定结果 playNoteSound），
+        // 否则同一个音符会被 renderLine 和判定各响一次
+
     }
     lastUnplayedNNNode: NNNode | NNNodeLike<NodeType.TAIL>;
     /**
@@ -783,6 +1590,7 @@ audioCurrentTime: number = 0;
      * @returns 
      */
     playSounds() {
+
         const beats = this.beats;
         const timeCalculator = this.chart.timeCalculator;
         const lastNNN: NNNOrTail = this.lastUnplayedNNNode;
@@ -795,6 +1603,8 @@ audioCurrentTime: number = 0;
         }
         let node: NNNOrTail = lastNNN;
         for (; node.type !== NodeType.TAIL && TC.toBeats(node.startTime) < beats; node = node.next) {
+            // 内层循环会遮蔽 node，先把这一拍的拍数取出来
+            const noteBeats = TC.toBeats(node.startTime);
             const nns = node.noteNodes;
             const hns = node.holdNodes;
             const nnl = nns.length;
@@ -806,7 +1616,7 @@ audioCurrentTime: number = 0;
                     if (note.isFake) {
                         continue;
                     }
-                    this.audioProcessor.playNoteSound(note.type);
+                    this.audioProcessor.playNoteSound(note.type, noteBeats);
                 }
             }
             const hnl = hns.length;
@@ -818,7 +1628,7 @@ audioCurrentTime: number = 0;
                     if (note.isFake) {
                         continue;
                     }
-                    this.audioProcessor.playNoteSound(NoteType.hold);
+                    this.audioProcessor.playNoteSound(NoteType.hold, noteBeats);
                 }
             }
         }
@@ -826,7 +1636,8 @@ audioCurrentTime: number = 0;
     }
     renderHitEffects(matrix: Matrix33, tree: NNList, startBeats: number, endBeats: number, timeCalculator: TimeCalculator) {
         let noteNode = tree.getNodeAt(startBeats, true);
-        const { hitContext, respack, renderingTime, hitEffectNoFollows } = this;
+        const { respack, renderingTime, hitEffectNoFollows } = this;
+        const hitContext = this.layers[HIT_EFFECT_LAYER][1];
         const line = tree.parentLine
         // console.log(hitContext.getTransform())
         const end = tree.getNodeAt(endBeats);
@@ -848,6 +1659,7 @@ audioCurrentTime: number = 0;
                 const {x, y} = new Coordinate(posX, yo).mul(hitEffectNoFollows ? this.calculateLineMatrix(line, beats) : matrix);
                 // console.log("he", x, y);
                 const he = note.tintHitEffects;
+                this.setDrawZ(hitContext, note.zIndexHitEffects ?? HIT_EFFECT_LAYER);
                 respack.hitDrawer(hitContext, x, y, heSize, renderingTime - timeCalculator.toSeconds(beats), he)
             }
 
@@ -866,7 +1678,8 @@ audioCurrentTime: number = 0;
      */
     renderHoldHitEffects(matrix: Matrix33, tree: HNList, beats: number, startBeats: number, endBeats: number, timeCalculator: TimeCalculator) {
         const start = tree.getNodeAt(startBeats, true);
-        const { hitContext, respack, renderingTime, hitEffectNoFollows } = this;
+        const { respack, renderingTime, hitEffectNoFollows } = this;
+        const hitContext = this.layers[HIT_EFFECT_LAYER][1];
         const line = tree.parentLine
         let noteNode = start;
         const end = tree.getNodeAt(endBeats);
@@ -900,6 +1713,7 @@ audioCurrentTime: number = 0;
                 while (beatsToRender >= Math.max(startBeats, TC.toBeats(note.startTime))) {
                     const {x, y} = new Coordinate(posX, yo).mul(hitEffectNoFollows ? this.calculateLineMatrix(line, beatsToRender) : matrix);
                     const tintHE = note.tintHitEffects;
+                    this.setDrawZ(hitContext, note.zIndexHitEffects ?? HIT_EFFECT_LAYER);
                     respack.hitDrawer(hitContext, x, y, heSize, renderingTime - timeCalculator.toSeconds(beatsToRender), tintHE);
                     beatsToRender -= HOLD_HE_INTERVAL;
                 }
@@ -949,12 +1763,13 @@ audioCurrentTime: number = 0;
     renderNote(note: Note, chord: boolean, positionY: number, beats: number, cover: boolean, endpositionY?: number) {
         // console.log("hyw?");
         // console.log(note, this.beats)
-        if (TC.toBeats(note.endTime) < beats) {
-            return;
-        }
+
+
         if (TC.toBeats(note.startTime) - note.visibleBeats > beats) {
             return;
         }
+
+
         const isJudging = TC.toBeats(note.startTime) <= beats
         if (positionY < 0 && (!endpositionY || endpositionY < 0) && cover && !isJudging) {
             return;
@@ -963,7 +1778,7 @@ audioCurrentTime: number = 0;
             positionY = 0;
         }
         const ratio = this.heightRatio;
-        const context = this.context;
+        const context = this.layers[NOTE_TYPE_LAYER_MAP[note.type]][1];
         const respack = this.respack;
         let zero = 0;
         const positionX = note.positionX;
@@ -974,7 +1789,6 @@ audioCurrentTime: number = 0;
             zero = note.yOffset;
         }
 
-
         positionY = -positionY;
         endpositionY = -endpositionY
         zero = -zero;
@@ -984,12 +1798,13 @@ audioCurrentTime: number = 0;
         const half = size / 2;
         const opac = note.alpha < 255
         context.save();
+        // PZP 的 zIndex：设置了就画到那一层，没设置就用音符类型对应的默认层
+        this.setDrawZ(context, note.zIndex);
         if (!note.above) {
             context.scale(1, -1);
         }
-        if (opac) {
-            context.globalAlpha = note.alpha / 255;
-        }
+
+
         if (note.type === NoteType.hold) {
             positionY = isJudging ? zero : positionY;
             length = isJudging ? (endpositionY - zero) : length;
@@ -997,20 +1812,24 @@ audioCurrentTime: number = 0;
             const HOLD_BODY = chord ? respack.HOLD_BODY_HL : respack.HOLD_BODY;
             const HOLD_HEAD = chord ? respack.HOLD_HEAD_HL : respack.HOLD_HEAD;
             const HOLD_TAIL = chord ? respack.HOLD_TAIL_HL : respack.HOLD_TAIL;
-            context.drawImage(HOLD_BODY, positionX - half, (positionY - length) * ratio, size, length * ratio);
+
+            const holdSize = chord ? respack.holdHlRatio * size : size;
+            const holdHalf = holdSize / 2;
+            context.drawImage(HOLD_BODY, positionX - holdHalf, (positionY - length) * ratio, holdSize, length * ratio);
             if (!isJudging || respack.holdKeepHead) {
-                const h = size * (HOLD_HEAD.height / HOLD_HEAD.width)
-                context.drawImage(HOLD_HEAD, positionX - half, (positionY * ratio - (respack.holdCompact ? h / 2 : 0)) ,
-                    size, h);
+                const h = holdSize * (HOLD_HEAD.height / HOLD_HEAD.width)
+                context.drawImage(HOLD_HEAD, positionX - holdHalf, (positionY * ratio - (respack.holdCompact ? h / 2 : 0)) ,
+                    holdSize, h);
             }
-            const tailHeight = size * (HOLD_TAIL.height / HOLD_TAIL.width)
-            context.drawImage(HOLD_TAIL, positionX - half, (positionY - length) * ratio - (respack.holdCompact ? tailHeight / 2 : tailHeight),
-                size, tailHeight);
+            const tailHeight = holdSize * (HOLD_TAIL.height / HOLD_TAIL.width)
+            context.drawImage(HOLD_TAIL, positionX - holdHalf, (positionY - length) * ratio - (respack.holdCompact ? tailHeight / 2 : tailHeight),
+                holdSize, tailHeight);
         } else {
             respack.noteDrawer(context, positionX, positionY * ratio, size, this.noteSize, note.type, chord, note.tint);
         }
         
         // 不再使用叠加的方法
+
         context.restore()
         
     }
@@ -1026,20 +1845,169 @@ audioCurrentTime: number = 0;
         return canvas;
     }
 
-    receive(chart: Chart, textureFetcher: (name: string) => Promise<ImageBitmap>) {
-        this.chart = chart;
-        // 还是播放器适合处理纹理请求这事（
 
-        const textures = chart.scanAllTextures();
-        textures.delete("line.png");
-        for (const texture of textures) {
-            textureFetcher(texture).then((bmp: ImageBitmap) => {
-                this.textureMapping.set(texture, bmp);
-            })
-        }
+    /**
+     * 设置资源适配器。
+     *
+     * 谱面引用的贴图 / 视频 / 着色器都由它提供，可以在 {@linkcode receive} 之前或之后调用；
+     * 已经有谱面的话会立刻补一次缺的资源。
+     *
+     * ```ts
+     * player.use({
+     *     texture: name => fetchImage(name),
+     *     video: name => fetchVideo(name),
+     *     shader: path => fetchShader(path),
+     * });
+     * ```
+     */
+    use(adapter: ResourceAdapter) {
+        this.adapter = adapter;
+        if (this.chart) void this.syncResources();
+        return this;
+    }
+
+    /**
+     * 监听编辑器的操作列表，编辑过程中新引用到的资源会自动补齐。
+     *
+     * 每次 `do` / `undo` / `redo` 后立刻对齐一次（扫描很便宜，已有的资源直接跳过），
+     * 连续操作由 {@linkcode syncResources} 自己合并。引用被删掉时不做任何处理——
+     * 已经加载的资源留着，不卸载。
+     *
+     * 不接编辑器（纯播放器）就不用调。重复调用会换掉上一个监听。
+     *
+     * ```ts
+     * player.watch(new Op.OperationList(chart));
+     * ```
+     */
+    watch(operations: OperationList) {
+        this.resourceWatcher?.detach();
+        this.resourceWatcher = new ResourceSyncWatcher(this, operations);
+        this.resourceWatcher.attach();
+        return this;
+    }
+
+    /** 停止监听操作列表 */
+    unwatch() {
+        this.resourceWatcher?.detach();
+        this.resourceWatcher = null;
+    }
+
+    /**
+     * 把已经加载好的资源交给另一个播放器（离屏录制用）
+     *
+     * 贴图 / 视频直接共用，适配器也一起带过去，这样对方 `receive()` 时不会重复取。
+     * @internal
+     */
+    copyResourcesTo(target: Player) {
+        target.textureMapping = new Map(this.textureMapping);
+        target.videoMapping = new Map(this.videoMapping);
+        target.adapter = this.adapter;
+    }
+
+    /**
+     * 接收一张谱面。
+     *
+     * 贴图 / 视频 / 着色器都从 {@linkcode use} 设置的适配器取；再 {@linkcode watch}
+     * 上编辑器的操作列表，之后编辑过程中新加的资源也会自动补。
+     *
+     * 重复调用可以换谱面，已经加载过的资源会保留。
+     */
+    async receive(chart: Chart) {
+        this.chart = chart;
         this.lastUnplayedNNNode = chart.nnnList.head.next;
+        await this.syncResources();
+
+    }
+
+    /**
+     * 把谱面当前引用到的资源补齐（已经加载过的跳过）。
+     *
+     * `receive()` 会调一次；编辑期由 {@linkcode watch} 按操作类型精准补，
+     * 这里留作兜底（比如批量操作、或宿主自己改了谱面结构）。
+     * @internal
+     */
+    async syncResources() {
+        const chart = this.chart;
+        if (!chart) return;
+        if (!this.adapter) return this.warnNoAdapter();
+        if (this.syncingResources) {
+            // 正在同步时又被叫了一次，等这一轮跑完再补一遍
+            this.syncPending = true;
+            return;
+        }
+        this.syncingResources = true;
+        try {
+            for (const name of chart.scanAllTextures()) await this.loadTexture(name);
+            for (const name of chart.scanAllVideos()) await this.loadVideo(name);
+
+        } finally {
+            this.syncingResources = false;
+            if (this.syncPending) {
+                this.syncPending = false;
+                void this.syncResources();
+            }
+        }
+    }
+
+    /**
+     * 取一张贴图（已有则跳过）
+     * @internal
+     */
+    async loadTexture(name: string) {
+        // line.png 是播放器自带的默认线纹理，谱面包里没有这个文件
+        if (!name || name === "line.png" || this.textureMapping.has(name)) return;
+        const adapter = this.adapter;
+        if (!adapter) return this.warnNoAdapter();
+        const texture = await this.fetchResource("texture", name, adapter.texture?.(name));
+        if (texture) this.textureMapping.set(name, texture);
+    }
+
+    /**
+     * 取一段视频（已有则跳过）
+     * @internal
+     */
+    async loadVideo(name: string) {
+        if (!name || this.videoMapping.has(name)) return;
+        const adapter = this.adapter;
+        if (!adapter) return this.warnNoAdapter();
+        const video = await this.fetchResource("video", name, adapter.video?.(name));
+        if (video) this.videoMapping.set(name, video);
+    }
+
+
+
+    private warnNoAdapter() {
+        this.warnResourceOnce("no-adapter",
+            "[Player] 还没有设置资源适配器，贴图/视频/着色器都拿不到；"
+            + "请先 player.use({ texture, video, shader })");
+    }
+
+    /** 取一个资源；适配器没实现或失败都只 warn 一次，返回 null */
+    private async fetchResource<T>(kind: string, name: string, job: Promise<T | null> | undefined): Promise<T | null> {
+        if (!job) {
+            this.warnResourceOnce(`missing:${kind}`,
+                `[Player] 资源适配器没有实现 ${kind}()，相关资源会被跳过（谱面里用到的第一个是 ${name}）`);
+            return null;
+        }
+        try {
+            return await job;
+        } catch (error) {
+            this.warnResourceOnce(`fail:${kind}:${name}`, `[Player] ${kind} 加载失败: ${name}`, error);
+            return null;
+        }
+    }
+
+    /** 同一类问题只提醒一次 */
+    private warnResourceOnce(key: string, message: string, error?: unknown) {
+        if (this.warnedResources.has(key)) return;
+        this.warnedResources.add(key);
+        if (error === undefined) console.warn(message);
+        else console.warn(message, error);
+    }
+
+    destroy() {
+        this.unwatch();
+        this.tinter.destroy();
     }
 }
-
-
 

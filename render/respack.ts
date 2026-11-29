@@ -2,11 +2,21 @@
 import YAML from "yaml";
 
 
-import { type PhiraRespackConfig } from "./respack-phira";
-import { NoteType } from "kipphi";
+import { type PhiraRespackConfig, type PhiraRespackConfigExtended } from "./respack-phira";
+import { hex2rgb, NoteType } from "kipphi";
+import { Tinter } from "./tinter";
+
+
 
 
 type HEX = number;
+
+/**
+ * 画音符 / 打击特效用的上下文。
+ * 浏览器端可能是 GPU 图层（LayerContext2D），Node 端是 skia-canvas 的 2D 上下文。
+ */
+
+type NoteDrawContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
 
 import { Image, Canvas, type CanvasRenderingContext2D } from "skia-canvas";
@@ -38,6 +48,8 @@ export class Respack {
     DRAG_HL: ImageBitmap;
 
     HIT_FX: CanvasDrawSource;
+    /** Good 判定用的打击特效（加载时就用 colorGood 预染好） */
+    HIT_FX_GOOD: CanvasDrawSource;
 
     TAP_SE?: FileBearer;
     FLICK_SE?: FileBearer;
@@ -55,16 +67,25 @@ export class Respack {
     hitFxDuration: number = 0.5;
 
     colorPerfect: number = 0xe1ffec9f;
+    /** Good 判定的打击特效颜色（蓝色），来自资源包 info.yml 的 `colorGood` */
+    colorGood: number = 0xa0eeff9f;
+
+    holdHlRatio: number = 1;
+
+    tinter = new Tinter("note");
 
     constructor() {
+        
     }
     hitDrawer: (
-        ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+        ctx: NoteDrawContext,
         cx: number,
         cy: number,
         width: number,
         timeOrBeats: number,
-        tint?: HEX
+        tint?: HEX,
+        /** 明确指定用哪张预染贴图：true = Good 版、false = Perfect 版、省略 = 按 tint 猜 */
+        good?: boolean
     ) => void;
     spawnHitDrawer() {
         const frames = this.hitFxFrames;
@@ -73,17 +94,36 @@ export class Respack {
         const fw = this.HIT_FX.width / frames[0];
         const fh = this.HIT_FX.height / frames[1];
         const asp = fh / fw;
-        this.hitDrawer = (ctx, cx, cy, width, time, tint) => {
+        const tinter = this.tinter;
+        this.hitDrawer = (ctx, cx, cy, width, time, tint, good) => {
             const frame = Math.floor(time / duration * totalFrames);
             const fx = frame % frames[0];
             const fy = Math.floor(frame / frames[0]);
             const height = width * asp;
-            ctx.drawImage((typeof tint === "number") ? this.getTintHitEffect(tint) : this.HIT_FX, fx * fw, fy * fh, fw, fh,
+            // Perfect / Good 有现成预染好的贴图，直接换图；
+            // 优先用调用方显式给的 `good`，不靠颜色比较 ——
+            // 有些资源包把 colorGood 和 colorPerfect 配成同一个值，比颜色会永远命中 Good 那张
+            // 其它 tint（判定线自定义色）才走运行时染色，否则会叠两层
+            const preTinted = good === true
+                ? this.HIT_FX_GOOD
+                : good === false
+                    ? this.HIT_FX
+                    : tint === this.colorGood
+                        ? this.HIT_FX_GOOD
+                        : tint === this.colorPerfect
+                            ? this.HIT_FX
+                            : null;
+            const needTint = typeof tint === "number" && tint !== 0xffffff && !preTinted;
+            if (needTint) {
+                tinter.setTint(ctx, hex2rgb(tint));
+            }
+            ctx.drawImage(preTinted ?? this.HIT_FX, fx * fw, fy * fh, fw, fh,
                 cx - width / 2, cy - height / 2, width, height);
+            if (needTint) tinter.clearTint(ctx);
         }
     }
     noteDrawer: (
-        ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+        ctx: NoteDrawContext,
         cx: number,
         cy: number,
         width: number,
@@ -100,13 +140,23 @@ export class Respack {
         const widths = arr.map(img => img ? img.width : 0);
         const heights = arr.map(img => img ? img.height : 0);
         const aspects = widths.map((w, i) => heights[i] / w);
+        const hlRatios = [this.TAP_HL.width / this.TAP.width, NaN, this.FLICK_HL.width / this.FLICK.width, this.DRAG_HL.width / this.DRAG.width];
+        const tinter = this.tinter;
         this.noteDrawer = (ctx, cx, cy, width, stdWidth, type, chord, tint) => {
             const index = type + (chord ? 4 : 0);
-            const img = tint ? this.getTintNote(tint, type, chord) : arr[index];
+            const ratio = chord ? hlRatios[type - 1] : 1;
+            const img = arr[index];
             const asp = aspects[index];
-            const height = stdWidth * asp
+            const height = stdWidth * asp * ratio;
+            width *= ratio;
+            
+            if (tint && tint !== 0xffffff) {
+                tinter.setTint(ctx, hex2rgb(tint))
+            }
             ctx.drawImage(img, cx - width / 2, cy - height / 2, width, height);
+            if (tint && tint !== 0xffffff) tinter.clearTint(ctx);
         };
+        this.holdHlRatio = this.HOLD_BODY_HL.width / this.HOLD_BODY.width;
     }
     // holdDrawer: (
     //     ctx: CanvasRenderingContext2D,
@@ -140,16 +190,22 @@ export class Respack {
         const pack = new Respack();
 
 
-        const meta = YAML.parse(await toText(await readFile("info.yml"))) as PhiraRespackConfig;
+        const meta = YAML.parse(await toText(await readFile("info.yml"))) as PhiraRespackConfigExtended;
         pack.holdKeepHead = meta.holdKeepHead;
         pack.holdRepeat = meta.holdRepeat;
         pack.holdCompact = meta.holdCompact;
         pack.hitFxFrames = meta.hitFx;
         pack.colorPerfect = meta.colorPerfect ?? 0xe1ffec9f;
+        pack.colorGood = meta.colorGood ?? 0xa0eeffff;
         pack.hitFxDuration = meta.hitFxDuration ?? 0.5;
 
         pack.HIT_FX = await Respack.loadImage(await readFile(`hit_fx.png`));
         pack.HIT_FX = await Respack.tintImage(pack.HIT_FX, pack.colorPerfect);
+        // Good 版也预染：运行时再叠一层染色会发绿，且每帧都要走一遍 tinter
+        pack.HIT_FX_GOOD = await Respack.tintImage(
+            await Respack.loadImage(await readFile(`hit_fx.png`)),
+            pack.colorGood,
+        );
 
         pack.TAP = await Respack.loadImage(await readFile("click.png"));
         pack.FLICK = await Respack.loadImage(await readFile("flick.png"));
@@ -166,18 +222,22 @@ export class Respack {
         pack.HOLD_BODY = await pack.cropImage(hold, 0, meta.holdAtlas[0], hold.width, hold.height - meta.holdAtlas[1] - meta.holdAtlas[0]);
         pack.HOLD_HEAD = await pack.cropImage(hold, 0, hold.height - meta.holdAtlas[1], hold.width, meta.holdAtlas[1]);
         
-        pack.HOLD_TAIL_HL = await pack.cropImage(hold_hl, 0, 0, hold_hl.width, meta.holdAtlas[0]);
-        pack.HOLD_BODY_HL = await pack.cropImage(hold_hl, 0, meta.holdAtlas[0], hold_hl.width, hold.height - meta.holdAtlas[1] - meta.holdAtlas[0]);
-        pack.HOLD_HEAD_HL = await pack.cropImage(hold_hl, 0, hold.height - meta.holdAtlas[1], hold_hl.width, meta.holdAtlas[1]);
+        pack.HOLD_TAIL_HL = await pack.cropImage(hold_hl, 0, 0, hold_hl.width, meta.holdAtlasMH[0]);
+        pack.HOLD_BODY_HL = await pack.cropImage(hold_hl, 0, meta.holdAtlasMH[0], hold_hl.width, hold_hl.height - meta.holdAtlasMH[1] - meta.holdAtlasMH[0]);
+        pack.HOLD_HEAD_HL = await pack.cropImage(hold_hl, 0, hold_hl.height - meta.holdAtlasMH[1], hold_hl.width, meta.holdAtlasMH[1]);
 
-        pack.TAP_SE = await readFile("click.ogg");
-        pack.FLICK_SE = await readFile("flick.ogg");
-        pack.DRAG_SE = await readFile("drag.ogg");
+        // 音效是**可选**的（Phira 资源包规范）：包里没有就让它们留空，
+        // 由 `AudioProcessor` 用自己的兜底音效。缺音效不该让整个资源包加载失败
+        const ext = meta.useAudio ?? "ogg";
+        pack.TAP_SE = await readFile(`click.${ext}`).catch(() => undefined);
+        pack.FLICK_SE = await readFile(`flick.${ext}`).catch(() => undefined);
+        pack.DRAG_SE = await readFile(`drag.${ext}`).catch(() => undefined);
 
         pack.spawnHitDrawer();
         pack.spawnNoteDrawer();
         return pack;
     }
+
     static async loadImage(buffer: Buffer) {
         if (!buffer) {
             throw new Error("Buffer is null or undefined");
@@ -222,50 +282,12 @@ export class Respack {
         return await createImageBitmap(canvas);
     }
 
-    static tintImageNonAlpha(image: CanvasDrawSource, tint: number): [OffscreenCanvas, Promise<ProcessedTexture>] {
-        const canvas = new OffscreenCanvas(image.width, image.height);
-        const context = canvas.getContext("2d");
-        context.drawImage(image, 0, 0);
-        context.globalCompositeOperation = "source-in";
-        context.fillStyle = `#${tint.toString(16).padStart(6, "0")}`;
-        context.fillRect(0, 0, image.width, image.height);
-        context.globalCompositeOperation = "multiply";
-        context.drawImage(image, 0, 0);
-        return [canvas, createImageBitmap(canvas)];
-    }
     
-    getTintNote(tint: HEX, type: NoteType, chord: boolean): ProcessedTexture {
-        const map = this.tintNotesMapping;
-        const key = tint | type << 24 | (chord ? 1 : 0) << 25; // 26位整形表示一个类型的Note贴图
-        const canBeSource = map.get(key);
-        if (canBeSource) {
-            return canBeSource;
-        }
-        const arr = [null,
-            // 1           2       3             4
-            this.TAP   , null, this.FLICK   , this.DRAG,
-            this.TAP_HL, null, this.FLICK_HL, this.DRAG_HL];
-        const original = arr[type + (chord ? 4 : 0)];
-        let [source, promisedBmp] = Respack.tintImageNonAlpha(original, tint);
-        map.set(key, source); // 在ImageBitmap创建完成之前，先使用Canvas临时代替
-        return source;
-    }
+    
     getNoteFromType(type: NoteType) {
         const arr = [null,
             // 1           2                 3             4
             this.TAP   , this.HOLD_HEAD, this.FLICK   , this.DRAG];
         return arr[type];
-    }
-    getTintHitEffect(tint: HEX): ProcessedTexture {
-        const map = this.tintEffectMapping;
-        const key = tint;
-        const canBeSource = map.get(key);
-        if (canBeSource) {
-            return canBeSource;
-        }
-        const HIT_FX = this.HIT_FX;
-        let [source, promisedBmp] = Respack.tintImageNonAlpha(HIT_FX, tint);
-        map.set(key, source);
-        return source;
     }
 }

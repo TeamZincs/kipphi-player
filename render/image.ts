@@ -4,6 +4,7 @@ import { NOTE_HEIGHT, NOTE_WIDTH } from "./constants";
 
 
 
+
 import { Canvas, Image, type CanvasRenderingContext2D } from "skia-canvas";
 async function createImageBitmap(s) {
     return s;
@@ -16,10 +17,11 @@ type OffscreenCanvas = Canvas;
 const OffscreenCanvas = Canvas;
 
 const __IS_BROWSER = false;
+type ImageSource = Blob | string | Buffer;
 const CELL_SIZE = 256;
 
-type ImageSource = Blob | string| Buffer;
 export class Images {
+
 
     static async loadAndOptimize({
         anchor, below
@@ -27,19 +29,24 @@ export class Images {
         anchor: ImageSource,
         below: ImageSource,
     }) {
+
     }
     static async loadImage(src: ImageSource) {
         src = src instanceof Blob ? URL.createObjectURL(src) : src;
         const img = new Image();
+
         return await new Promise<HTMLImageElement>((resolve, reject) => {
             img.onload = () => resolve(img);
-            img.onerror = reject;
+            // 直接把 Event 丢出去的话，上层 `error.message` 是 undefined，
+            // 只会看到「初始化失败：undefined」，根本不知道是哪张图、什么地址
+            img.onerror = () => reject(new Error(`图片加载失败：${img.src}`));
             img.src = src;
         });
     }
     static async loadNoteImage(src: ImageSource) {
         const img = await Images.loadImage(src);
         const canvas = new OffscreenCanvas(NOTE_WIDTH, NOTE_HEIGHT);
+
         const w = img.width;
         const h = img.height;
         canvas.getContext("2d")
@@ -48,6 +55,7 @@ export class Images {
     }
     static async loadHoldImage(src: ImageSource) {
         const img = await Images.loadImage(src);
+
         const w = img.width;
         const h = img.height;
         const canvas = new OffscreenCanvas(NOTE_WIDTH, h);
