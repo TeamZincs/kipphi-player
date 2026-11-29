@@ -90,6 +90,7 @@
                 session.respack,
                 { renderer: prepared.renderer },
             );
+            session.audioProcessor.volume = 0;
 
             player.use(prepared.adapter);
             // 曲终结算画面（autoplay 默认关，可玩模式打开）
@@ -118,6 +119,9 @@
         playing = false;
         status = "已停止";
     }
+
+    let offset = $node({get: () => (player?.baseOffset || 0), set: (o) => player.baseOffset = o, active: true});
+
 </script>
 
 <div class="page">
@@ -133,6 +137,12 @@
                 if (file) load(file);
             }}
         >
+        <br>
+        <label>
+            偏移: {offset}ms
+        </label>
+        <input type="range" min="-400" max="400" step="1" style="width: 100%" bind:value={offset}>
+        <br>
         <label>
             比例
             <select
@@ -157,7 +167,7 @@
     <canvas
         class="screen"
         bind:this={canvasEl}
-        width="1350"
+        width="1600"
         height="900"
         style="touch-action: none"
     ></canvas>
