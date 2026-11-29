@@ -159,7 +159,7 @@ gpu.flush();                    // 排序 + 合批 + 实例化绘制，并清空
 
 ### 按 z 区间做后处理
 
-`setEffect(from, to, chain)` 可以给某个 z 区间挂一条着色器链（区间**左闭右开**）：
+`setEffect(range)` 每帧收**一个区间树**，给一段 z 挂一条着色器链（区间**左闭右开**）：
 
 ```typescript
 gpu.addShader({
@@ -175,10 +175,18 @@ gpu.addShader({
     return mix(c, vec4f(1.0) - c, factor);`,
 });
 
-gpu.setEffect(0, 9, [{ shader: "invert", uniforms: { factor: 1 } }]);   // 只影响 z < 9 的图层
+gpu.setEffect({
+    from: 0, to: 9, chain: [{ shader: "invert", uniforms: { factor: 1 } }],   // 只影响 z < 9 的图层
+    children: [
+        // [3, 4) 先过自己的着色器，结果再交给外层 [0, 9) 继续处理
+        { from: 3, to: 4, chain: [{ shader: "wave", uniforms: { amplitude: 2 } }] },
+    ],
+});
 ```
 
-- 区间内的图层先画到离屏纹理，再过着色器链，最后叠加回整帧；整帧画完一次性贴回画布
+- `chain` 可以为空：这就是一个 no-op 区间，只用来把几个互不相干的子区间打包成一个根
+- 区间内的图层先画到离屏纹理，子区间各自处理后贴回父区间的纹理，最后整块过着色器链，再叠加回整帧
+- 树的结构（谁嵌在谁里面、冲突怎么解决）由调用方组装，这一层不做合并也不排序；兄弟区间必须互不相交且按 `from` 升序
 - 着色器里可用 `uv`、`screenTexture`、`screenSize`、`time`，自定义 uniform 用 `uniform float x; // %默认值%` 声明
 - **uniform 布局是自动解析的**，不用手写 `layout`：GLSL 看 `uniform` 声明，WGSL 看 `// @uniform float x = 0.5` 注释指令，两者都有时合并（同名以 WGSL 为准）；只有想覆盖解析结果时才需要显式写 `layout`
 - 谱面没给某个 uniform 时用声明的默认值

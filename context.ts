@@ -74,10 +74,17 @@ export interface FlushStats {
  * 特效是「一整帧里某个 z 区间的内容画到离屏纹理后，再过一遍全屏着色器」。
  * 区间由调用方决定，因此「只影响谱面不影响 UI」这种事情只要让区间不含
  * UI 所在图层就行了（参考 Phira 的 effect.global）。
+ *
+ * 区间可以成树（见 EffectRange）：子区间的结果贴回父区间的纹理，父区间的
+ * 链最后整块跑一遍。谁嵌在谁里面由调用方组装，这里只负责按树渲染。
  * ------------------------------------------------------------------ */
 
-/** uniform 的取值：标量、二元组或四元组 */
-export type EffectUniformValue = number | readonly [number, number] | readonly [number, number, number, number];
+/** uniform 的取值：标量、二元组、三元组或四元组（float / vec2 / vec3 / vec4） */
+export type EffectUniformValue =
+    | number
+    | readonly [number, number]
+    | readonly [number, number, number]
+    | readonly [number, number, number, number];
 export type EffectUniforms = Record<string, EffectUniformValue>;
 
 /** 一次特效请求：用哪个着色器、uniform 当前取什么值 */
@@ -91,14 +98,14 @@ export interface EffectShader {
     /** 唯一名字，Phira 里就是 effect.shader（内置名或 `/包内路径`） */
     name: string;
     /**
-     * uniform 布局：名字 -> 分量数（1 = float，2 = vec2，4 = vec4）。
+     * uniform 布局：名字 -> 分量数（1 = float，2 = vec2，3 = vec3，4 = vec4）。
      *
      * **一般不用写**：会从源码里自动解析——
      * GLSL 看 `uniform float x; // %默认值%` 声明，
      * WGSL 看 `// @uniform float x = 0.5` 注释指令，
      * 两者都有时合并（同名以 WGSL 为准）。显式给出时则覆盖解析结果。
      */
-    layout?: Record<string, 1 | 2 | 4>;
+    layout?: Record<string, 1 | 2 | 3 | 4>;
     /** WebGL 1 用的片元着色器（GLSL ES 1.00），可用内置的 uv / screenTexture / screenSize / time */
     glsl?: string;
     /** WebGPU 用的片元主体（WGSL，返回值 vec4f），变量名与 GLSL 版一致 */
@@ -112,11 +119,27 @@ export interface EffectShader {
     wgslPrelude?: string;
 }
 
-/** 一个 z 区间上依次应用的特效链。区间是**左闭右开**的 `[from, to)` */
+/**
+ * 一个 z 区间上依次应用的特效链，可以带**子区间**。区间是**左闭右开**的 `[from, to)`。
+ *
+ * 渲染时一个区间是这样处理的：
+ *
+ * 1. `[from, to)` 里不属于任何子区间的内容按 z 顺序画进一张离屏纹理；
+ * 2. 子区间各自递归处理自己那一段（内容 → 子链 → 结果贴回父区间的纹理），
+ *    所以子区间只影响自己那一段 z，不会因为被包住而变大；
+ * 3. 整块纹理再依次过本区间的 `chain`，结果交给调用方（父区间或画布）。
+ *
+ * `chain` 允许为空：这就是一个 **no-op 区间**，只用来把几个子区间拼在一起，
+ * 比如 `[3,4)` 和 `[5,6)` 两个特效可以挂在一个空的根区间下。
+ *
+ * 树的组装（谁嵌在谁里面、冲突怎么解决）是调用方的事，这里不做任何合并或排序。
+ */
 export interface EffectRange {
     from: number;
     to: number;
     chain: EffectRequest[];
+    /** 内层区间：必须落在 `[from, to)` 里，兄弟之间互不相交，并按 `from` 升序排列 */
+    children?: EffectRange[];
 }
 
 export interface AnyGPUContext2DOptions {
@@ -455,7 +478,7 @@ type TextureSource = TexImageSource | Uint8Array;
 /** 后端编译好的特效着色器 */
 interface CompiledEffect {
     /** uniform 名字 -> 分量数，顺序即打包顺序 */
-    layout: Record<string, 1 | 2 | 4>;
+    layout: Record<string, 1 | 2 | 3 | 4>;
 }
 
 interface RenderBackend {
@@ -630,44 +653,51 @@ function buildEffectFragment(source: string): string {
  * // @uniform vec2 offset
  * ```
  *
- * 类型写 GLSL 风格（float / vec2 / vec4）或 WGSL 风格（f32 / vec2f / vec4f）都行。
+ * 类型写 GLSL 风格（float / vec2 / vec3 / vec4）或 WGSL 风格（f32 / vec2f / vec3f / vec4f）都行。
  * 有 `glsl` 版本时通常不用写这些，直接复用 GLSL 的 uniform 声明。
  */
-function parseWGSLUniforms(source: string): { layout: Record<string, 1 | 2 | 4>; defaults: EffectUniforms } {
-    const layout: Record<string, 1 | 2 | 4> = {};
+function parseWGSLUniforms(source: string): { layout: Record<string, 1 | 2 | 3 | 4>; defaults: EffectUniforms } {
+    const layout: Record<string, 1 | 2 | 3 | 4> = {};
     const defaults: EffectUniforms = {};
-    const pattern = /\/\/\s*@uniform\s+(f32|float|vec2f|vec2|vec4f|vec4)\s+([A-Za-z_]\w*)(?:\s*=\s*([-\d.,\s]+))?/g;
+    const pattern = /\/\/\s*@uniform\s+(f32|float|vec2f|vec2|vec3f|vec3|vec4f|vec4)\s+([A-Za-z_]\w*)(?:\s*=\s*([-\d.,\s]+))?/g;
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(source)) !== null) {
         const type = match[1]!;
         const name = match[2]!;
-        layout[name] = type === "float" || type === "f32" ? 1 : type === "vec2" || type === "vec2f" ? 2 : 4;
+        layout[name] = type === "float" || type === "f32" ? 1
+            : type === "vec2" || type === "vec2f" ? 2
+            : type === "vec3" || type === "vec3f" ? 3
+            : 4;
         const raw = match[3]?.trim();
         if (raw === undefined || raw === "") continue;
         const parts = raw.split(/[\s,]+/).filter(Boolean).map(Number);
         if (parts.length && parts.every(item => Number.isFinite(item))) {
-            defaults[name] = parts.length === 1 ? parts[0]! : parts as [number, number] | [number, number, number, number];
+            defaults[name] = parts.length === 1
+                ? parts[0]!
+                : parts as [number, number] | [number, number, number] | [number, number, number, number];
         }
     }
     return { layout, defaults };
 }
 
 /** 从 GLSL 源码里解析 uniform 声明（含 `// %默认值%`） */
-function parseGLSLUniforms(source: string): { layout: Record<string, 1 | 2 | 4>; defaults: EffectUniforms } {
-    const layout: Record<string, 1 | 2 | 4> = {};
+function parseGLSLUniforms(source: string): { layout: Record<string, 1 | 2 | 3 | 4>; defaults: EffectUniforms } {
+    const layout: Record<string, 1 | 2 | 3 | 4> = {};
     const defaults: EffectUniforms = {};
-    const pattern = /uniform\s+(float|vec2|vec4)\s+(\w+)\s*;(?:\s*\/\/\s*%([^%]*)%)?/g;
+    const pattern = /uniform\s+(float|vec2|vec3|vec4)\s+(\w+)\s*;(?:\s*\/\/\s*%([^%]*)%)?/g;
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(source)) !== null) {
         const type = match[1]!;
         const name = match[2]!;
         if (name === "screenTexture" || name === "screenSize" || name === "time") continue;
-        layout[name] = type === "float" ? 1 : type === "vec2" ? 2 : 4;
+        layout[name] = type === "float" ? 1 : type === "vec2" ? 2 : type === "vec3" ? 3 : 4;
         if (match[3] !== undefined) {
             const raw = match[3].trim();
             const parts = raw.split(/[\s,]+/).filter(Boolean).map(Number);
             if (parts.length && parts.every(item => Number.isFinite(item))) {
-                defaults[name] = parts.length === 1 ? parts[0]! : parts as [number, number] | [number, number, number, number];
+                defaults[name] = parts.length === 1
+                    ? parts[0]!
+                    : parts as [number, number] | [number, number, number] | [number, number, number, number];
             }
         }
     }
@@ -678,7 +708,7 @@ function parseGLSLUniforms(source: string): { layout: Record<string, 1 | 2 | 4>;
  * 解析着色器的 uniform 布局：GLSL 的 `uniform` 声明 + WGSL 的 `// @uniform` 注释，
  * 显式给了 `shader.layout` 的话以它为准（只覆盖同名项）。
  */
-function resolveEffectLayout(shader: EffectShader): { layout: Record<string, 1 | 2 | 4>; defaults: EffectUniforms } {
+function resolveEffectLayout(shader: EffectShader): { layout: Record<string, 1 | 2 | 3 | 4>; defaults: EffectUniforms } {
     const glsl = shader.glsl ? parseGLSLUniforms(shader.glsl) : null;
     const wgsl = shader.wgsl ? parseWGSLUniforms(shader.wgsl) : null;
     return {
@@ -1022,8 +1052,13 @@ class WebGL1Backend implements RenderBackend {
             const numbers = typeof value === "number" ? [value] : value;
             if (components === 1) gl.uniform1f(location, numbers[0]!);
             else if (components === 2) gl.uniform2f(location, numbers[0]!, numbers[1]!);
+            else if (components === 3) gl.uniform3f(location, numbers[0]!, numbers[1]!, numbers[2]!);
             else gl.uniform4f(location, numbers[0]!, numbers[1]!, numbers[2]!, numbers[3]!);
         }
+
+        // 特效 / 贴图统一按预乘 alpha 的「over」混合（和 WebGPU 的 pipeline 一致），
+        // 不能沿用上一批实例绘制留下的 blendFunc：特效结果要叠加在已有内容上
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
         gl.bindBuffer(gl.ARRAY_BUFFER, this.effectQuad);
         gl.vertexAttribPointer(effect.pos, 2, gl.FLOAT, false, 16, 0);
@@ -1116,10 +1151,11 @@ fn fs(frag: VSOut) -> @location(0) vec4f {
 `;
 
 /** 按 WGSL 的 uniform 布局规则排布 screenSize / time / 用户 uniform */
-function buildWGSLUniformLayout(user: { name: string; components: 1 | 2 | 4 }[]) {
+function buildWGSLUniformLayout(user: { name: string; components: 1 | 2 | 3 | 4 }[]) {
+    // WGSL 的 std140 式布局：vec3 对齐 16、只占 12 字节（后面的标量可以塞进第 4 个 slot）
     const alignOf = (components: number) => (components === 1 ? 4 : components === 2 ? 8 : 16);
-    const sizeOf = (components: number) => (components === 1 ? 4 : components === 2 ? 8 : 16);
-    const typeOf = (components: number) => (components === 1 ? "f32" : components === 2 ? "vec2f" : "vec4f");
+    const sizeOf = (components: number) => (components === 1 ? 4 : components === 2 ? 8 : components === 3 ? 12 : 16);
+    const typeOf = (components: number) => (components === 1 ? "f32" : components === 2 ? "vec2f" : components === 3 ? "vec3f" : "vec4f");
 
     const fields = ["screenSize: vec2f", "time: f32"];
     const offsets: Record<string, number> = {};
@@ -2302,15 +2338,19 @@ export class AnyGPUContext2D {
     private readonly shaderRegistry = new Map<string, EffectShader>();
     /** 已编译的着色器（按 EffectShader 对象缓存，避免每帧重新编译） */
     private readonly compiledShaders = new Map<EffectShader, CompiledEffect>();
-    /** 本帧的特效区间，按 from 升序、互不重叠 */
-    private effectRanges: EffectRange[] = [];
-    /** 后处理用的离屏纹理：[0] 是整帧的累积目标，其余是特效链的中间结果 */
-    private scratchTargets: unknown[] | null = null;
+    /** 这一帧的特效区间树（每帧只收一个根区间，结构由调用方组装好） */
+    private effectRoot: EffectRange | null = null;
+    /** 后处理用的离屏纹理池：按需增长，用完归还，下一帧接着用 */
+    private targetPool: unknown[] = [];
+    /** 池子里当前已占用的数量（LIFO 归还） */
+    private targetUsed = 0;
     /** 上面那批目标分配时的尺寸，画布改了宽高就必须重分配 */
     private scratchWidth = 0;
     private scratchHeight = 0;
     /** 本帧跑过的特效着色器趟数 */
     private effectPasses = 0;
+    /** sortedScratch 里有效实例数，特效做 z 二分查找时要用 */
+    private sortedCount = 0;
 
     private constructor(
         readonly canvas: HTMLCanvasElement | OffscreenCanvas,
@@ -2419,41 +2459,38 @@ export class AnyGPUContext2D {
     }
 
     /**
-     * 设置某个 z 区间上依次应用的特效链。
+     * 设置这一帧的特效区间树。
      *
-     * 区间是**左闭右开**的 `[from, to)`，同一区间重复设置会覆盖。
-     * 特效在每帧 flush 时才真正执行，因此这里只记录请求，uniform 的值随取随用。
+     * **每帧只收一个根区间**：树的形状（谁嵌在谁里面、谁和谁冲突、冲突时留谁）
+     * 完全由调用方组装好，这里既不合并也不排序，收到什么就按什么渲染。
+     * 传 `null` 表示这一帧没有特效。
+     *
+     * 渲染语义见 {@linkcode EffectRange}：子区间只处理自己那一段 z，结果贴回
+     * 父区间的纹理，父区间的链最后整块跑一遍。`chain` 为空的 no-op 区间就是
+     * 用来把几个互不相干的子区间打包成一个根的。
      *
      * ```ts
-     * // 只让 [0, 9) 的谱面图层过一遍模糊，UI（z=9）不受影响
-     * gpu.setEffect(0, 9, [{ shader: "blur", uniforms: { radius: 4 } }]);
+     * gpu.setEffect({
+     *     from: 0, to: 9, chain: [{ shader: "blur", uniforms: { radius: 4 } }],
+     *     children: [
+     *         // [3, 4) 先过自己的着色器，结果留在模糊里继续被处理
+     *         { from: 3, to: 4, chain: [{ shader: "wave", uniforms: { amplitude: 2 } }] },
+     *     ],
+     * });
      * ```
      */
-    setEffect(from: number, to: number, chain: readonly EffectRequest[]) {
-        if (!(to > from) || chain.length === 0) {
-            this.clearEffect(from, to);
-            return;
-        }
-        // 区间不允许重叠：后来设置的会顶掉重叠的旧区间
-        this.effectRanges = this.effectRanges.filter(range => range.to <= from || range.from >= to);
-        const range: EffectRange = { from, to, chain: [...chain] };
-        const index = this.effectRanges.findIndex(item => item.from >= from);
-        this.effectRanges.splice(Math.max(index, 0), 0, range);
+    setEffect(range: EffectRange | null) {
+        this.effectRoot = range;
     }
 
-    /** 清除某个 z 区间上的特效 */
-    clearEffect(from: number, to: number) {
-        this.effectRanges = this.effectRanges.filter(range => range.to <= from || range.from >= to);
-    }
-
-    /** 清掉所有特效区间（每帧重新设置即可） */
+    /** 清掉这一帧的特效区间树（每帧重新设置即可） */
     clearEffects() {
-        this.effectRanges = [];
+        this.effectRoot = null;
     }
 
-    /** 当前设置的特效区间（调试用） */
-    get effects(): readonly EffectRange[] {
-        return this.effectRanges;
+    /** 当前设置的特效区间树（调试用） */
+    get effects(): EffectRange | null {
+        return this.effectRoot;
     }
 
     /** 把着色器编译成当前后端能用的东西；当前后端没有对应源码 / 编译失败时返回 null */
@@ -2669,13 +2706,14 @@ export class AnyGPUContext2D {
             }
 
             this.backend.uploadInstances(sorted, total);
+            this.sortedCount = total;
 
-            const ranges = this.activeEffectRanges();
-            if (ranges.length === 0) {
-                // 快路径：没有任何特效，直接画到画布上
+            const root = this.effectRoot;
+            if (!root) {
+                // 快路径：没有特效，直接画到画布上
                 batches = this.renderSegments(0, total, null);
             } else {
-                batches = this.renderWithEffects(total, ranges);
+                batches = this.renderWithEffects(total, root);
             }
         } else {
             // 空帧也要清一次画布，否则会留着上一帧的内容
@@ -2691,16 +2729,6 @@ export class AnyGPUContext2D {
         this.sweepTextures();
 
         return { instances: total, batches, effects: this.effectPasses };
-    }
-
-    /** 只留下链非空的区间，并按起点排序 */
-    private activeEffectRanges(): EffectRange[] {
-        const ranges: EffectRange[] = [];
-        for (const range of this.effectRanges) {
-            if (range.chain.length > 0) ranges.push(range);
-        }
-        ranges.sort((a, b) => a.from - b.from);
-        return ranges;
     }
 
     /** 把 [first, first + count) 按「纹理 + 混合模式」切批，画进 target */
@@ -2746,117 +2774,152 @@ export class AnyGPUContext2D {
 
     /**
      * 有特效时的渲染流程：
-     *   每个区间的内容先画到离屏纹理，再依次过特效链，最后叠加到整帧累积目标上；
-     *   整帧画完后一次性贴回画布。
-     * 这样「只影响谱面、不影响 UI」只要让特效区间不含 UI 图层即可。
+     *
+     * 根区间之外的内容直接画到整帧累积目标上，根区间内部交给
+     * {@linkcode renderRange} 递归处理，整帧画完后一次性贴回画布。
+     * 这样「只影响谱面、不影响 UI」只要让根区间不含 UI 图层即可。
      */
-    private renderWithEffects(total: number, ranges: EffectRange[]): number {
+    private renderWithEffects(total: number, root: EffectRange): number {
         const width = Math.max(1, this.canvas.width);
         const height = Math.max(1, this.canvas.height);
 
-        // [0] 整帧累积目标，[1] 区间内容，[2..] 特效链中间结果
-        const longest = ranges.reduce((max, range) => Math.max(max, range.chain.length), 0);
-        const needed = 1 + Math.max(1, longest);
         // 尺寸也要比：画布换了宽高比之后，旧尺寸的离屏纹理会把整帧拉伸
         // （NDC 是归一化的，画进旧画框再贴回新画布就是非等比拉伸）
-        if (!this.scratchTargets
-            || this.scratchTargets.length < needed
-            || this.scratchWidth !== width
-            || this.scratchHeight !== height) {
+        if (this.scratchWidth !== width || this.scratchHeight !== height) {
             this.releaseScratchTargets();
-            this.scratchTargets = [];
-            for (let i = 0; i < needed; i++) {
-                this.scratchTargets.push(this.backend.createRenderTarget(width, height));
-            }
             this.scratchWidth = width;
             this.scratchHeight = height;
         }
+        this.targetUsed = 0;
 
-        const frame = this.scratchTargets[0]!;
-        const content = this.scratchTargets[1]!;
-        let batches = 0;
-
+        const frame = this.acquireTarget();
         // 整帧累积目标每帧开始清一次
         this.backend.clearRenderTarget(frame);
 
-        let index = 0;
-        let rangeIndex = 0;
-        while (index < total) {
-            const chain = this.chainAt(ranges, rangeIndex, this.sortedScratch[index * INSTANCE_FLOATS + OFFSET_Z]!);
-            // 同步推进区间游标
-            while (rangeIndex < ranges.length && ranges[rangeIndex]!.to < this.sortedScratch[index * INSTANCE_FLOATS + OFFSET_Z]!) rangeIndex++;
+        const start = this.firstInstanceFrom(root.from);
+        const end = this.firstInstanceFrom(root.to);
 
-            let end = index + 1;
-            while (end < total) {
-                const next = this.chainAt(ranges, rangeIndex, this.sortedScratch[end * INSTANCE_FLOATS + OFFSET_Z]!);
-                if (next !== chain) break;
-                end++;
-            }
-
-            const count = end - index;
-            if (!chain) {
-                batches += this.renderSegments(index, count, frame);
-            } else {
-                // 区间内容每次都从干净的纹理开始
-                this.backend.clearRenderTarget(content);
-                batches += this.renderSegments(index, count, content);
-
-                // 先把能用上的着色器挑出来：不存在 / 编译失败的直接跳过，
-                // 一个都不剩时原样把内容贴回去，绝不能让它消失
-                const usable: { effect: CompiledEffect; request: EffectRequest }[] = [];
-                for (const request of chain) {
-                    const shader = this.shaderRegistry.get(request.shader);
-                    if (!shader) continue;
-                    const effect = this.compileEffectFor(shader);
-                    if (!effect) continue;
-                    usable.push({ effect, request });
-                }
-
-                if (usable.length === 0) {
-                    // 静默降级：这个区间的着色器一个都用不了，就当作没有特效
-                    this.backend.blit(content, frame);
-                } else {
-                    let source = content;
-                    for (let i = 0; i < usable.length; i++) {
-                        const { effect, request } = usable[i]!;
-                        const last = i === usable.length - 1;
-                        const destination = last ? frame : this.scratchTargets[2 + i]!;
-                        // 中间结果整屏覆盖，先清掉残留
-                        if (!last) this.backend.clearRenderTarget(destination);
-                        this.backend.runEffect(
-                            effect,
-                            source,
-                            destination,
-                            request.uniforms ?? {},
-                            width, height, this.time,
-                        );
-                        this.effectPasses++;
-                        source = destination;
-                    }
-                }
-            }
-            index = end;
-        }
+        let batches = 0;
+        if (start > 0) batches += this.renderSegments(0, start, frame);
+        batches += this.renderRange(root, start, end, frame, width, height);
+        if (end < total) batches += this.renderSegments(end, total - end, frame);
 
         this.backend.blit(frame, null);
         return batches;
     }
 
-    /** z 处覆盖的特效链；区间左闭右开，没有则返回 null */
-    private chainAt(ranges: EffectRange[], from: number, z: number): EffectRequest[] | null {
-        for (let i = from; i < ranges.length; i++) {
-            const range = ranges[i]!;
-            if (range.to <= z) continue;
-            if (range.from > z) return null;
-            return range.chain;
+    /**
+     * 把一个区间（连带它的子区间）渲染进 destination，返回提交的批次数。
+     *
+     * 区间里的实例按 z 顺序处理：不属于子区间的直接画进本区间的纹理，遇到子区间
+     * 就递归（子区间自己处理自己那一段 z，结果按预乘 alpha 贴回这张纹理）。
+     * 整块内容齐了，本区间的 `chain` 才整块跑一遍；`chain` 为空时就是原样贴过去。
+     */
+    private renderRange(
+        node: EffectRange,
+        start: number,
+        end: number,
+        destination: unknown,
+        width: number,
+        height: number,
+    ): number {
+        if (end <= start) return 0;
+
+        const content = this.acquireTarget();
+        this.backend.clearRenderTarget(content);
+
+        let batches = 0;
+        let index = start;
+        for (const child of node.children ?? []) {
+            const childFrom = Math.max(index, this.firstInstanceFrom(child.from));
+            const childTo = Math.min(end, this.firstInstanceFrom(child.to));
+            if (childTo <= childFrom) continue;
+            if (childFrom > index) batches += this.renderSegments(index, childFrom - index, content);
+            batches += this.renderRange(child, childFrom, childTo, content, width, height);
+            index = childTo;
         }
-        return null;
+        if (end > index) batches += this.renderSegments(index, end - index, content);
+
+        this.applyChain(node.chain, content, destination, width, height);
+        this.releaseTarget();
+        return batches;
+    }
+
+    /**
+     * 把一条链依次跑完：`source --chain--> destination`。
+     *
+     * 不存在 / 编译失败的着色器直接跳过；一个都用不了时原样把内容贴过去，
+     * 绝不能让它消失。
+     */
+    private applyChain(
+        chain: readonly EffectRequest[],
+        source: unknown,
+        destination: unknown,
+        width: number,
+        height: number,
+    ) {
+        const usable: { effect: CompiledEffect; request: EffectRequest }[] = [];
+        for (const request of chain) {
+            const shader = this.shaderRegistry.get(request.shader);
+            if (!shader) continue;
+            const effect = this.compileEffectFor(shader);
+            if (!effect) continue;
+            usable.push({ effect, request });
+        }
+
+        if (usable.length === 0) {
+            this.backend.blit(source, destination);
+            return;
+        }
+
+        let from = source;
+        let intermediates = 0;
+        for (let i = 0; i < usable.length; i++) {
+            const { effect, request } = usable[i]!;
+            const last = i === usable.length - 1;
+            let to: unknown = destination;
+            if (!last) {
+                to = this.acquireTarget();
+                intermediates++;
+                // 中间结果整屏覆盖，先清掉残留
+                this.backend.clearRenderTarget(to);
+            }
+            this.backend.runEffect(effect, from, to, request.uniforms ?? {}, width, height, this.time);
+            this.effectPasses++;
+            from = to;
+        }
+        // 中间结果用完就还回池子（LIFO）
+        this.targetUsed -= intermediates;
+    }
+
+    /** 第一个 z >= value 的实例下标（sortedScratch 已按 z 升序） */
+    private firstInstanceFrom(value: number): number {
+        let low = 0;
+        let high = this.sortedCount;
+        while (low < high) {
+            const mid = (low + high) >>> 1;
+            if (this.sortedScratch[mid * INSTANCE_FLOATS + OFFSET_Z]! < value) low = mid + 1;
+            else high = mid;
+        }
+        return low;
+    }
+
+    /** 从池子里拿一块当前画布尺寸的离屏纹理（没有就新建一块） */
+    private acquireTarget(): unknown {
+        if (this.targetUsed >= this.targetPool.length) {
+            this.targetPool.push(this.backend.createRenderTarget(this.scratchWidth, this.scratchHeight));
+        }
+        return this.targetPool[this.targetUsed++]!;
+    }
+
+    private releaseTarget() {
+        if (this.targetUsed > 0) this.targetUsed--;
     }
 
     private releaseScratchTargets() {
-        if (!this.scratchTargets) return;
-        for (const target of this.scratchTargets) this.backend.destroyRenderTarget(target);
-        this.scratchTargets = null;
+        for (const target of this.targetPool) this.backend.destroyRenderTarget(target);
+        this.targetPool.length = 0;
+        this.targetUsed = 0;
     }
 
     /** 回收已淘汰且本帧不再被引用的纹理 */
@@ -2887,7 +2950,7 @@ export class AnyGPUContext2D {
         for (const compiled of this.compiledShaders.values()) this.backend.destroyEffect(compiled);
         this.compiledShaders.clear();
         this.shaderRegistry.clear();
-        this.effectRanges = [];
+        this.effectRoot = null;
         this.layerList.length = 0;
         this.backend.destroy();
     }
