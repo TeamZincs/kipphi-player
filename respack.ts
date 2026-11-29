@@ -46,6 +46,19 @@ const toText = (buffer: Buffer) => buffer.toString();
 type CanvasDrawSource = Canvas | Image;
 } */
 
+/**
+ * 在联合类型的绘制上下文上调用 `drawImage`
+ *
+ * `NoteDrawContext` 既是浏览器的 2D 上下文、也是 GPU 图层（`LayerContext2D`）：
+ * 前者的 `drawImage` 吃 `CanvasImageSource`、后者吃 `TexImageSource`，两个参数类型
+ * 互不相关，联合类型因此整体「不可调用」（TS2349）。运行时两者都支持同样的
+ * 3/5/9 参数重载，所以这里按目标上下文的形状收窄一次，调用点不用各写一份断言。
+ */
+const drawImage = (ctx: NoteDrawContext, image: CanvasDrawSource, ...args: number[]) =>
+    (ctx as unknown as {
+        drawImage(image: CanvasDrawSource, ...args: number[]): void;
+    }).drawImage(image, ...args);
+
 export class Respack {
     TAP: ImageBitmap;
     HOLD_HEAD: Cropped;
@@ -131,7 +144,7 @@ export class Respack {
             if (needTint) {
                 tinter.setTint(ctx, hex2rgb(tint));
             }
-            ctx.drawImage(preTinted ?? this.HIT_FX, fx * fw, fy * fh, fw, fh,
+            drawImage(ctx, preTinted ?? this.HIT_FX, fx * fw, fy * fh, fw, fh,
                 cx - width / 2, cy - height / 2, width, height);
             if (needTint) tinter.clearTint(ctx);
         }
@@ -167,7 +180,7 @@ export class Respack {
             if (tint && tint !== 0xffffff) {
                 tinter.setTint(ctx, hex2rgb(tint))
             }
-            ctx.drawImage(img, cx - width / 2, cy - height / 2, width, height);
+            drawImage(ctx, img, cx - width / 2, cy - height / 2, width, height);
             if (tint && tint !== 0xffffff) tinter.clearTint(ctx);
         };
         this.holdHlRatio = this.HOLD_BODY_HL.width / this.HOLD_BODY.width;

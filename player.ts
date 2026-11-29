@@ -2115,7 +2115,10 @@ export class Player extends EventTarget {
                 this.layers[index] = [null, this.gpu.createLayer(index)];
             }
             this.chartUIContext = this.layers[CHART_UI_LAYER]![1];
+// #begin(default,simulator)
+            // 内置着色器只有浏览器/可玩构建里有（渲染构建的着色器由调用方注入）
             this.gpu.addShaders(BUILTIN_EFFECT_SHADERS);
+// #end
         } else {
             this.context = canvas.getContext("2d");
             this.overlayContext = this.context;
@@ -3207,8 +3210,8 @@ export class Player extends EventTarget {
 // #begin(default)
         const line = this.chart.judgeLines[this.greenLine];
 // #end
-/* #only(simulator) {
-        // 可玩构建没有 greenLine，曲线调试固定看第 0 条
+/* #only(render,simulator) {
+        // 可玩构建与渲染构建都没有 greenLine，曲线调试固定看第 0 条
         const line = this.chart.judgeLines[0];
 } */
         const curveMinDuration = this.curveMinDuration;
@@ -3371,14 +3374,15 @@ export class Player extends EventTarget {
 // #begin(default)
                 if (this.showsLineID || this.greenLine === judgeLine.id) {
 // #end
-/* #only(simulator) {
+/* #only(render,simulator) {
+                // 可玩构建与渲染构建都没有 greenLine，只看 showsLineID
                 if (this.showsLineID) {
 } */
                     const context = this.layers[TEXTURE_BOUNDS_LAYER][1];
 // #begin(default)
                     context.strokeStyle = this.greenLine === judgeLine.id ? "rgb(100, 255, 100)" : "#FFF4";
 // #end
-/* #only(simulator) {
+/* #only(render,simulator) {
                     context.strokeStyle = "#FFF4";
 } */
                     context.lineWidth = 3;

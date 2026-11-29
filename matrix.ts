@@ -55,9 +55,12 @@ export class Matrix33 {
     ymul(x: number, y: number) {
         return x * this.b + y * this.d + this.f;
     }
+// #begin(default,simulator)
+    /** 渲染构建（Node）没有 DOM，`DOMMatrix` 也从没被用过 */
     static fromDOMMatrix({a, b, c, d, e, f}: DOMMatrix) {
         return new Matrix33(a, b, c, d, e, f)
     }
+// #end
 }
 
 export const identity = new Matrix33(1, 0, 0, 1, 0, 0);
