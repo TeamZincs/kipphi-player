@@ -455,7 +455,7 @@ export class Player extends EventTarget {
                 this.layers[index] = [null, this.gpu.createLayer(index)];
             }
             this.chartUIContext = this.layers[CHART_UI_LAYER]![1];
-            this.gpu.addShaders(BUILTIN_EFFECT_SHADERS);
+
         } else {
             this.context = canvas.getContext("2d");
             this.overlayContext = this.context;
@@ -1261,7 +1261,8 @@ export class Player extends EventTarget {
         const timeCalculator = this.chart.timeCalculator;
         const curveFPS = this.curveFPS;
 
-
+        // 可玩构建与渲染构建都没有 greenLine，曲线调试固定看第 0 条
+        const line = this.chart.judgeLines[0];
         const curveMinDuration = this.curveMinDuration;
         // const beatss: number[] = [];
         // const beatss2: number[] = [];
@@ -1420,10 +1421,11 @@ export class Player extends EventTarget {
                 context.drawImage(texture,
                     -width * anchor[0], -height * anchor[1], width, height);
 
-
+                // 可玩构建与渲染构建都没有 greenLine，只看 showsLineID
+                if (this.showsLineID) {
                     const context = this.layers[TEXTURE_BOUNDS_LAYER][1];
 
-
+                    context.strokeStyle = "#FFF4";
                     context.lineWidth = 3;
                     context.setLineDash([20, 10, 5, 10]);
                     context.strokeRect(-width * anchor[0] * scaleX, -height * anchor[1] * scaleY, width * scaleX, height * scaleY);

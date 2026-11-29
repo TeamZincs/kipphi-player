@@ -2054,6 +2054,7 @@ export class Player extends EventTarget {
                 this.layers[index] = [null, this.gpu.createLayer(index)];
             }
             this.chartUIContext = this.layers[CHART_UI_LAYER]![1];
+            // 内置着色器只有浏览器/可玩构建里有（渲染构建的着色器由调用方注入）
             this.gpu.addShaders(BUILTIN_EFFECT_SHADERS);
         } else {
             this.context = canvas.getContext("2d");
@@ -3085,7 +3086,7 @@ export class Player extends EventTarget {
         const timeCalculator = this.chart.timeCalculator;
         const curveFPS = this.curveFPS;
 
-        // 可玩构建没有 greenLine，曲线调试固定看第 0 条
+        // 可玩构建与渲染构建都没有 greenLine，曲线调试固定看第 0 条
         const line = this.chart.judgeLines[0];
         const curveMinDuration = this.curveMinDuration;
         // const beatss: number[] = [];
@@ -3245,6 +3246,7 @@ export class Player extends EventTarget {
                 context.drawImage(texture,
                     -width * anchor[0], -height * anchor[1], width, height);
 
+                // 可玩构建与渲染构建都没有 greenLine，只看 showsLineID
                 if (this.showsLineID) {
                     const context = this.layers[TEXTURE_BOUNDS_LAYER][1];
 

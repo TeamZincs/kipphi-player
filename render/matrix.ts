@@ -56,9 +56,7 @@ export class Matrix33 {
     ymul(x: number, y: number) {
         return x * this.b + y * this.d + this.f;
     }
-    static fromDOMMatrix({a, b, c, d, e, f}: DOMMatrix) {
-        return new Matrix33(a, b, c, d, e, f)
-    }
+
 }
 
 export const identity = new Matrix33(1, 0, 0, 1, 0, 0);
