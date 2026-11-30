@@ -203,6 +203,15 @@ export class Texture {
 
 class InstanceBuffer {
     floats = new Float32Array(INSTANCE_FLOATS * 256);
+    /**
+     * z 的**双精度**副本，与 `floats` 一一对应
+     *
+     * 顶点属性里只能是 float32，但 z 在 CPU 侧要用来排序、做二分区间的边界、
+     * 以及调试过滤，f32 的精度根本不够：`zIndex: 1501.114514` 存成 f32 会变成
+     * `1501.114501953125`，同量级下 ulp 约 1.2e-4，比它更窄的 z 区间就没法表达了。
+     * 所以真正的 z 放这里，属性里那两个分量只是给深度用的（而且当前没人读）。
+     */
+    zs = new Float64Array(256);
     textures: (Texture | null)[] = [];
     count = 0;
 
@@ -217,6 +226,11 @@ class InstanceBuffer {
             const next = new Float32Array(Math.max(needed, this.floats.length * 2));
             next.set(this.floats.subarray(0, this.count * INSTANCE_FLOATS));
             this.floats = next;
+        }
+        if (this.count + 1 > this.zs.length) {
+            const next = new Float64Array(Math.max(this.count + 1, this.zs.length * 2));
+            next.set(this.zs.subarray(0, this.count));
+            this.zs = next;
         }
         const offset = this.count * INSTANCE_FLOATS;
         this.count++;
@@ -2142,6 +2156,8 @@ export class LayerContext2D {
         f[offset + OFFSET_COLOR + 3] = color[3];
         f[offset + OFFSET_Z] = this.state.z;
         f[offset + OFFSET_BLEND] = this.state.blend;
+        // 属性里那份是 f32（只能这么宽），排序/过滤/分区读下面这份 f64
+        buffer.zs[offset / INSTANCE_FLOATS] = this.state.z;
     }
 
     /** 三角形等于「BR 与 BL 重合」的四边形 */
@@ -2336,6 +2352,10 @@ export class AnyGPUContext2D {
     private readonly layerList: LayerContext2D[] = [];
 
     private combinedScratch: Float32Array = new Float32Array(0);
+    /** 合批后每个实例的 f64 z（与 `combinedScratch` 一一对应） */
+    private combinedZScratch: Float64Array = new Float64Array(0);
+    /** 排序后每个实例的 f64 z（特效分区的二分查找用） */
+    private sortedZ: Float64Array = new Float64Array(0);
     private sortedScratch: Float32Array = new Float32Array(0);
     /** 与 sortedScratch 一一对应的纹理引用 */
     private sortedTextures: (Texture | null)[] = [];
@@ -2354,11 +2374,14 @@ export class AnyGPUContext2D {
     /** 这一帧的特效区间树（每帧只收一个根区间，结构由调用方组装好） */
     private effectRoot: EffectRange | null = null;
     /**
-     * 调试用：只画 z 落在这个区间里的内容（左闭右开），`null` 表示不过滤
+     * 调试用：只画 z 落在给定二元组里（含第一个、不含第二个），`null` 表示不过滤
      *
      * 过滤发生在合批之前、特效分区之前，所以剩下的内容**照常过着色器**——
      * 想单独看某一层被某个 effect 处理成什么样时，把它设成那一层的区间即可，
-     * 比如 `gpu.debugZRange = [8, 9)` 只看暂停按钮那一层。
+     * 比如 `gpu.debugZRange = [8, 9]` 只看暂停按钮那一层。
+     *
+     * 比较用的是实例的 **f64** z（见 {@linkcode InstanceBuffer.zs}），两端严格按
+     * "含起点、不含终点"判断，窗口写得再窄也不会因为舍入误差漏掉实例。
      *
      * 被滤掉的实例不会产生离屏渲染（空区间直接跳过），代价基本为零。
      * 注意它只作用于 `flush()` 的绘制，不影响状态机、也不影响图层记录。
@@ -2698,6 +2721,9 @@ export class AnyGPUContext2D {
         let batches = 0;
         for (const layer of this.layerList) recorded += layer.buffer.count;
 
+        /** 合批后的 f64 z（与 `combinedScratch` 一一对应；排序/分区都用它） */
+        let combinedZ = this.combinedZScratch;
+
         // 合批后的实例数。调试过滤会把它压得比 `recorded` 小
         let total = 0;
         const textures: (Texture | null)[] = new Array(recorded);
@@ -2705,33 +2731,43 @@ export class AnyGPUContext2D {
         if (recorded > 0) {
             const combined = this.ensure(this.combinedScratch, recorded * INSTANCE_FLOATS);
             this.combinedScratch = combined;
+            combinedZ = this.ensureZ(this.combinedZScratch, recorded);
+            this.combinedZScratch = combinedZ;
 
             /*
              * 只保留 z 落在 debugZRange 里的实例。
              *
              * 放在合批之前（也就是特效分区之前），这样被滤掉的实例根本不参与
              * 排序和离屏渲染，而留下来的照常走特效链。
+             *
+             * 比较用的是 `buffer.zs` 里的 **f64** z，不是顶点属性里那份 f32：
+             * f32 在 1501 附近的 ulp 约 1.2e-4，`zIndex: 1501.114514` 存进去会变成
+             * 1501.114501953125，比 1501.11451 还小一点点 —— 窗口稍微窄一点就
+             * 查不到东西了。f64 没有这个问题，边界可以严格比较。
              */
             const filter = this.debugZRange;
             for (const layer of this.layerList) {
                 const count = layer.buffer.count;
                 if (count === 0) continue;
                 const floats = layer.buffer.floats;
+                const zs = layer.buffer.zs;
                 if (!filter) {
                     // 没有调试过滤时保持原来的整块拷贝，不改热路径
                     combined.set(floats.subarray(0, count * INSTANCE_FLOATS), total * INSTANCE_FLOATS);
+                    combinedZ.set(zs.subarray(0, count), total);
                     for (let i = 0; i < count; i++) textures[total + i] = layer.buffer.textures[i] ?? null;
                     total += count;
                     continue;
                 }
                 for (let i = 0; i < count; i++) {
-                    const source = i * INSTANCE_FLOATS;
-                    const z = floats[source + OFFSET_Z]!;
+                    const z = zs[i]!;
                     if (!(z >= filter[0] && z < filter[1])) continue;
+                    const source = i * INSTANCE_FLOATS;
                     combined.set(
                         floats.subarray(source, source + INSTANCE_FLOATS),
                         total * INSTANCE_FLOATS
                     );
+                    combinedZ[total] = z;
                     textures[total] = layer.buffer.textures[i] ?? null;
                     total++;
                 }
@@ -2744,10 +2780,12 @@ export class AnyGPUContext2D {
             // z 稳定排序：同 z 的绘制保持记录顺序
             const order = new Array<number>(total);
             for (let i = 0; i < total; i++) order[i] = i;
-            order.sort((a, b) => combined[a * INSTANCE_FLOATS + OFFSET_Z]! - combined[b * INSTANCE_FLOATS + OFFSET_Z]!);
+            order.sort((a, b) => combinedZ[a]! - combinedZ[b]!);
 
             const sorted = this.ensure(this.sortedScratch, total * INSTANCE_FLOATS);
             this.sortedScratch = sorted;
+            const sortedZ = this.ensureZ(this.sortedZ, total);
+            this.sortedZ = sortedZ;
             const sortedTextures = this.ensureTextures(total);
             this.sortedTextures = sortedTextures;
 
@@ -2755,6 +2793,7 @@ export class AnyGPUContext2D {
                 const source = order[k]!;
                 const offset = source * INSTANCE_FLOATS;
                 sorted.set(combined.subarray(offset, offset + INSTANCE_FLOATS), k * INSTANCE_FLOATS);
+                sortedZ[k] = combinedZ[source]!;
                 sortedTextures[k] = textures[source] ?? null;
             }
 
@@ -2945,13 +2984,14 @@ export class AnyGPUContext2D {
         this.targetUsed -= intermediates;
     }
 
-    /** 第一个 z >= value 的实例下标（sortedScratch 已按 z 升序） */
+    /** 第一个 z >= value 的实例下标（`sortedZ` 已按 z 升序） */
     private firstInstanceFrom(value: number): number {
         let low = 0;
         let high = this.sortedCount;
+        const sortedZ = this.sortedZ;
         while (low < high) {
             const mid = (low + high) >>> 1;
-            if (this.sortedScratch[mid * INSTANCE_FLOATS + OFFSET_Z]! < value) low = mid + 1;
+            if (sortedZ[mid]! < value) low = mid + 1;
             else high = mid;
         }
         return low;
@@ -2987,6 +3027,14 @@ export class AnyGPUContext2D {
         let size = buffer.length || INSTANCE_FLOATS * 256;
         while (size < length) size *= 2;
         return new Float32Array(size);
+    }
+
+    /** z 的 f64 侧数组扩容（元素个数，不是 float 个数） */
+    private ensureZ(buffer: Float64Array, count: number): Float64Array {
+        if (buffer.length >= count) return buffer;
+        let size = buffer.length || 256;
+        while (size < count) size *= 2;
+        return new Float64Array(size);
     }
 
     private ensureTextures(count: number): (Texture | null)[] {
