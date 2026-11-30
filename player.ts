@@ -1258,6 +1258,13 @@ const GPU_Z_F32_MAX = 3.4028234663852886e38;
  * 能表示的最大有限值，用户传什么都在它下面（`setDrawZ` 里还会把越界的夹回来）。
  */
 const GPU_Z_HUD = GPU_Z_F32_MAX;
+/**
+ * 用户 `zIndex` 的上界：比 HUD 低一个 f32 ulp（这个量级上的间隔是 2^104）。
+ *
+ * 夹到 `GPU_Z_F32_MAX` 也能防住 Infinity，但那样极端值会和 HUD 等 z，
+ * 而等 z 时谁在上取决于提交顺序（覆盖层比 UI 图层先建），不保险。
+ */
+const GPU_Z_USER_MAX = GPU_Z_F32_MAX - 2 ** 104;
 /** 17 贴图边框 / 线号 / 曲线（调试） */
 const GPU_Z_DEBUG = 17;
 const GPU_Z_MAX = 18;
@@ -4137,7 +4144,7 @@ export class Player extends EventTarget {
          */
         (context as unknown as { z: number }).z = Number.isNaN(z)
             ? 0
-            : Math.min(GPU_Z_F32_MAX, Math.max(-GPU_Z_F32_MAX, z));
+            : Math.min(GPU_Z_USER_MAX, Math.max(-GPU_Z_USER_MAX, z));
     }
 
     /**
