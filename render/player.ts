@@ -168,16 +168,14 @@ const GPU_Z_UI_TITLE = 14;
 /** 15 等级名称与难度 */
 const GPU_Z_UI_LEVEL = 15;
 /**
- * 16 是 global 特效的范围上界（不含）。
- *
- * HUD 本身不在这——它在 {@linkcode GPU_Z_HUD}。
- */
-const GPU_Z_EFFECT_TOP = 16;
-/**
  * f32 的上界。
  *
  * 实例缓冲里 z 是 float32：超过它的值会被舍入成 Infinity，而 `flush` 的排序是
  * `z_a - z_b`，两个 Infinity 相减得到 NaN，整帧的顺序就乱了。
+ *
+ * 特效树的范围上界也用它：谱师写的 `targetRange` 可能比所有整数层都大，
+ * 上界卡在 16 的话 `applyEffects` 会把这种区间当成非法、直接扔掉。HUD 正好压在
+ * 这个值上，而区间是左闭右开的，所以 HUD 依然落在特效范围之外。
  */
 const GPU_Z_F32_MAX = 3.4028234663852886e38;
 /**

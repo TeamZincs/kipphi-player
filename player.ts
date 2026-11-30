@@ -1238,16 +1238,14 @@ const GPU_Z_UI_TITLE = 14;
 /** 15 等级名称与难度 */
 const GPU_Z_UI_LEVEL = 15;
 /**
- * 16 是 global 特效的范围上界（不含）。
- *
- * HUD 本身不在这——它在 {@linkcode GPU_Z_HUD}。
- */
-const GPU_Z_EFFECT_TOP = 16;
-/**
  * f32 的上界。
  *
  * 实例缓冲里 z 是 float32：超过它的值会被舍入成 Infinity，而 `flush` 的排序是
  * `z_a - z_b`，两个 Infinity 相减得到 NaN，整帧的顺序就乱了。
+ *
+ * 特效树的范围上界也用它：谱师写的 `targetRange` 可能比所有整数层都大，
+ * 上界卡在 16 的话 `applyEffects` 会把这种区间当成非法、直接扔掉。HUD 正好压在
+ * 这个值上，而区间是左闭右开的，所以 HUD 依然落在特效范围之外。
  */
 const GPU_Z_F32_MAX = 3.4028234663852886e38;
 /**
@@ -4040,16 +4038,18 @@ export class Player extends EventTarget {
      *
      * 每个特效的作用范围（Z 轴）：
      *
-     * - `global: true` → `[0, GPU_Z_EFFECT_TOP)`，即谱面 + 谱面 UI，
-     *   但**永远不含** HUD（它在 f32 上界上）；此时 `targetRange` 无效；
+     * - `global: true` → `[0, GPU_Z_F32_MAX)`，即整个屏幕（含谱面 UI），
+     *   但**永远不含** HUD —— 它正好压在 `GPU_Z_F32_MAX` 上，而区间右开；此时
+     *   `targetRange` 无效；
      * - 带 `targetRange`（PhiZone Player 的扩展）→ `[minZIndex, maxZIndex)`，
-     *   并夹到 `[0, GPU_Z_UI)`，不会伸进 UI；
+     *   上限只夹到 f32 上界（不再是 16），所以谱师写 `maxZIndex: 100` 也能生效；
+     *   只有不写 `targetRange` 时才默认停在 UI 之下；
      * - 都没有 → `[0, GPU_Z_UI)`，谱面自己的 UI 不受影响。
      *
      * 同一时刻可能有多个特效的范围交叠，这里**把区间组装成一棵树**再交给
      * context（一帧只传一个根区间，context 不碰嵌套关系）：
      *
-     * - 根区间是 `[0, GPU_Z_EFFECT_TOP)` 上的 no-op，普通特效作为子树挂进去；
+     * - 根区间是 `[0, GPU_Z_F32_MAX)` 上的 no-op，普通特效作为子树挂进去；
      * - global 特效就是根的 `chain`，包住所有窗口，最后整块跑一遍；
      * - 一层包住另一层 → 嵌进去，内层只处理自己那段 z，结果交给外层继续处理；
      * - 相交但互不包含 → 非法组合，丢掉其中一个并计数（右上角显示）。
@@ -4088,7 +4088,7 @@ export class Player extends EventTarget {
             // 写了的按谱面的来，但仍然不允许伸进只放帧率/时间的覆盖层
             const range = effect.targetRange;
             const from = Math.max(GPU_Z_BASE, range ? range.minZIndex : GPU_Z_BASE);
-            const to = Math.min(range ? GPU_Z_EFFECT_TOP : GPU_Z_UI, range ? range.maxZIndex : GPU_Z_UI);
+            const to = Math.min(range ? GPU_Z_F32_MAX : GPU_Z_UI, range ? range.maxZIndex : GPU_Z_UI);
             // 整段都在覆盖层上就直接忽略
             if (!(to > from)) continue;
             windows.push({ from, to, exclusive: range?.exclusive === true, chain });
@@ -4104,7 +4104,7 @@ export class Player extends EventTarget {
 
         // 根区间：整条 z 轴、本体是 no-op，普通特效都作为子树挂进去。
         // global 特效就是根自己的链 —— 它包住所有窗口，自然最后整块跑一遍
-        const root: EffectRange = { from: GPU_Z_BASE, to: GPU_Z_EFFECT_TOP, chain: [], children: [] };
+        const root: EffectRange = { from: GPU_Z_BASE, to: GPU_Z_F32_MAX, chain: [], children: [] };
 
         // exclusive 的先插，非法相交时它留下；其余按声明顺序（sort 是稳定的），先写的留下
         windows.sort((a, b) => Number(b.exclusive) - Number(a.exclusive));

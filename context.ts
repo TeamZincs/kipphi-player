@@ -146,7 +146,18 @@ export interface AnyGPUContext2DOptions {
     canvas: HTMLCanvasElement | OffscreenCanvas;
     /** 缺省 'auto'：优先 WebGPU，失败则回退 WebGL 1 */
     backend?: BackendKind | "auto";
-    /** z 归一化范围，缺省 [0, 1] */
+    /**
+     * 深度归一化范围，缺省 `[0, 1]`
+     *
+     * 只影响顶点着色器写进 `gl_Position.z` 的那点深度。目前两个后端都没开深度测试
+     * （WebGL1 里 `gl.disable(gl.DEPTH_TEST)`，WebGPU 管线没有 depthStencil），
+     * 绘制顺序完全靠 CPU 侧按 z 排序，所以这个范围取多大都不影响画面。
+     *
+     * **别**把它设成特效树的 z 上界（f32 上界）：跨到 `3.4e38` 时 `1 / span`
+     * 约 `2.9e-39`，低于 float32 的最小规格化数 `1.18e-38`，会被硬件 flush 成 0；
+     * 就算不 flush，24 位深度也只能分辨 `1/2^24`，谱面那点 z（0~17）会全塌到一层。
+     * 真要启用深度，就得让跨度保持在能分辨的量级，或者改成对数映射。
+     */
     zRange?: [number, number];
     /** 每帧开始时清屏的颜色，null 表示不清屏 */
     clearColor?: ColorLike | null;
