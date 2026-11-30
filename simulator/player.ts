@@ -1152,21 +1152,31 @@ const DRAG_LAYER = 4;
 const TAP_LAYER = 5;
 const FLICK_LAYER = 6;
 const HIT_EFFECT_LAYER = 7;
-const TEXTURE_BOUNDS_LAYER = 8;
 const NOTE_TYPE_LAYER_MAP = [null, TAP_LAYER, HOLD_LAYER, FLICK_LAYER, DRAG_LAYER]
 /**
  * GPU 模式：图层下标直接当 z 用。
  *
  * ```
- * 0       底图（模糊背景 + 压暗）
- * 1       背景视频
- * [2, 3)  判定线（没有 zIndex 的线按 zOrder 排序后等间距分槽）
- * 3~6     hold / drag / tap / flick 音符层
- * 7       打击特效
- * 8       贴图边框（调试）
- * 9       谱面自己的 UI（combo/进度条/曲名/线号/曲线）
- * 10      只放帧率和时间的覆盖层 —— 它永远不进特效区间
+ * 0        底图（模糊背景 + 压暗）
+ * 1        背景视频
+ * [2, 3)   判定线（没有 zIndex 的线按 zOrder 排序后等间距分槽）
+ * 3~6      hold / drag / tap / flick 音符层
+ * 7        打击特效
+ * 8~15     PhiZone 规定的谱面 UI 层，见下表
+ * 16       只放帧率和时间的覆盖层 —— 它永远不进特效区间
+ * 17       贴图边框 / 线号 / 曲线（调试）
  * ```
+ *
+ * UI 沿用 PhiZone 的编号：
+ *
+ * ```
+ * 8  暂停按钮           9  Combo 计数器       10 Combo 下的文字   11 分数
+ * 12 标准差与准确率（本项目没有，跳过）
+ * 13 进度条             14 曲目标题           15 等级名称与难度
+ * ```
+ *
+ * UI 元素**共用一个图层画布**，靠 `setDrawZ` 各给一个 z；没有 GPU 上下文时 z 没有
+ * 意义，它们本来就全落在图层 8 上 —— 多开 2D 画布只会多一遍合成，不划算。
  *
  * 判定线不能和底图共用 0：谱师写 `zIndex: 2` 时希望它压在背景和视频之上，
  * 而背景视频是 1。所以底图/视频各占一个整数，线挤在 [2, 3) 里。
@@ -1180,10 +1190,33 @@ const GPU_Z_VIDEO = 1;
 const GPU_Z_LINE_BASE = 2;
 /** 判定线 z 区间的上界（不含） */
 const GPU_Z_LINE_TOP = 3;
-const CHART_UI_LAYER = 9;
+/** 谱面 UI 的基础图层：暂停按钮，同时也是 2D 模式下所有 UI 的落点 */
+const CHART_UI_LAYER = 8;
+/** 非 global 特效的上界：含 UI 层开始的部分不受影响 */
 const GPU_Z_UI = CHART_UI_LAYER;
-const GPU_Z_OVERLAY = 10;
-const GPU_Z_MAX = 11;
+/* ---- PhiZone 的 8~15 层 ---- */
+/** 8 暂停按钮 */
+const GPU_Z_UI_PAUSE = 8;
+/** 9 Combo 计数器 */
+const GPU_Z_UI_COMBO = 9;
+/** 10 Combo 计数器下方的文字 */
+const GPU_Z_UI_COMBO_TEXT = 10;
+/** 11 分数 */
+const GPU_Z_UI_SCORE = 11;
+// 12 是 PhiZone 的标准差与准确率，本项目没有
+/** 13 进度条 */
+const GPU_Z_UI_BAR = 13;
+/** 14 曲目标题 */
+const GPU_Z_UI_TITLE = 14;
+/** 15 等级名称与难度 */
+const GPU_Z_UI_LEVEL = 15;
+/** 16 只放帧率和时间的覆盖层 */
+const GPU_Z_OVERLAY = 16;
+/** 17 贴图边框 / 线号 / 曲线（调试） */
+const GPU_Z_DEBUG = 17;
+const GPU_Z_MAX = 18;
+/** 贴图边框所在的图层（调试），同时也是它的 z */
+const TEXTURE_BOUNDS_LAYER = GPU_Z_DEBUG;
 const NO_LAYER_INDICES = [HOLD_LAYER, DRAG_LAYER, TAP_LAYER, FLICK_LAYER, HIT_EFFECT_LAYER, TEXTURE_BOUNDS_LAYER, CHART_UI_LAYER];
 
 
@@ -2039,7 +2072,7 @@ export class Player extends EventTarget {
 
     // 不使用无法寻路SVG滤镜的OffscreenCanvas
     // GPU 模式下第一项为 null（不需要中间画布），第二项是 LayerContext2D
-    layers: [HTMLCanvasElement | null, PlayContext2D][] = new Array(10);
+    layers: [HTMLCanvasElement | null, PlayContext2D][] = new Array(GPU_Z_MAX);
     
 
     public height: number;
@@ -2940,11 +2973,13 @@ export class Player extends EventTarget {
             const combo = this.playState.combo;
             const hw = STANDARD_WIDTH / 2;
 
-            // name
+            // name（PhiZone 14 层：曲目标题）
+            this.setDrawZ(chartUI, GPU_Z_UI_TITLE);
             setTransformAlphaScaleColor(chart.nameAttach, WHITE, identity.translate(-hw + 43, hh - 34))
             chartUI.fillText(title, 0, 0);
 
-            // level
+            // level（PhiZone 15 层：等级名称与难度）
+            this.setDrawZ(chartUI, GPU_Z_UI_LEVEL);
             chartUI.textAlign = "right";
             setTransformAlphaScaleColor(chart.levelAttach, WHITE, identity.translate(hw - 43, hh - 34))
             chartUI.fillText(level, 0, 0);
@@ -2956,10 +2991,13 @@ export class Player extends EventTarget {
             const score = this.playState.score;
             const text = score.toFixed(0).padStart(7, "0")
             chartUI.textBaseline = "top";
+            // score（PhiZone 11 层）
+            this.setDrawZ(chartUI, GPU_Z_UI_SCORE);
             setTransformAlphaScaleColor(chart.scoreAttach, WHITE, identity.translate(hw - 39, -hh + 30))
             chartUI.fillText(text, 0, 0);
 
-            // pause
+            // pause（PhiZone 8 层）
+            this.setDrawZ(chartUI, GPU_Z_UI_PAUSE);
             setTransformAlphaScaleColor(chart.pauseAttach, WHITE, identity.translate(-hw + 39, -hh + 30))
             chartUI.fillRect(0, 2, 8, 30)
             chartUI.fillRect(16, 2, 8, 30)
@@ -2973,7 +3011,8 @@ export class Player extends EventTarget {
                 32,
             );
 
-            // bar
+            // bar（PhiZone 13 层）
+            this.setDrawZ(chartUI, GPU_Z_UI_BAR);
             const progress = this.time / chart.duration;
             const barWidth = progress * STANDARD_WIDTH;
             setTransformAlphaScaleColor(chart.barAttach, [170, 170, 170], identity.translate(-hw, -hh));
@@ -2986,10 +3025,14 @@ export class Player extends EventTarget {
                 chartUI.textAlign = "center";
                 chartUI.textBaseline = "alphabetic";
 
+                // Combo 数字（PhiZone 9 层）
+                this.setDrawZ(chartUI, GPU_Z_UI_COMBO);
                 chartUI.font = "64px phigros"
                 setTransformAlphaScaleColor(chart.combonumberAttach, WHITE, identity.translate(0, -hh + 50))
                 chartUI.fillText(combo.toString(), 0, 20);
 
+                // Combo 下方文字（PhiZone 10 层）
+                this.setDrawZ(chartUI, GPU_Z_UI_COMBO_TEXT);
                 chartUI.font = "24px phigros";
                 setTransformAlphaScaleColor(chart.comboAttach, WHITE, identity.translate(0, -hh + 95))
                 chartUI.fillText(COMBO_TEXT, 0, 0);
@@ -3108,8 +3151,9 @@ export class Player extends EventTarget {
         }
     }
     renderLineCurve(beats: number) {
-        // 属于谱面 UI，跟着谱面一起被特效处理
+        // 属于谱面 UI，跟着谱面一起被特效处理；调试用，压在 UI 之上
         const context = this.chartUIContext;
+        this.setDrawZ(context, GPU_Z_DEBUG);
         const timeCalculator = this.chart.timeCalculator;
         const curveFPS = this.curveFPS;
 
@@ -3166,6 +3210,7 @@ export class Player extends EventTarget {
     }
     renderLineIDs() {
         const context = this.chartUIContext;
+        this.setDrawZ(context, GPU_Z_DEBUG);
         const map = this.map;
         context.save();
         context.setTransform(this.baseMatrix);
