@@ -168,31 +168,27 @@ const GPU_Z_UI_TITLE = 14;
 /** 15 等级名称与难度 */
 const GPU_Z_UI_LEVEL = 15;
 /**
- * f32 的上界。
+ * f64 能表示的最大有限值。
  *
- * 实例缓冲里 z 是 float32：超过它的值会被舍入成 Infinity，而 `flush` 的排序是
- * `z_a - z_b`，两个 Infinity 相减得到 NaN，整帧的顺序就乱了。
- *
- * 特效树的范围上界也用它：谱师写的 `targetRange` 可能比所有整数层都大，
- * 上界卡在 16 的话 `applyEffects` 会把这种区间当成非法、直接扔掉。HUD 正好压在
- * 这个值上，而区间是左闭右开的，所以 HUD 依然落在特效范围之外。
+ * 特效树的范围上界用它：谱师写的 `targetRange` 可能比所有整数层都大，上界卡在
+ * 16 的话 `applyEffects` 会把这种区间当成非法、直接扔掉。HUD 正好压在这个值上，
+ * 而区间不含右端，所以 HUD 依然落在特效范围之外。
  */
-const GPU_Z_F32_MAX = 3.4028234663852886e38;
+const GPU_Z_MAX_VALUE = Number.MAX_VALUE;
 /**
- * HUD（帧率 / 时间）的 z：直接压 f32 上界
+ * 用户 `zIndex` 能到达的最高值：比 f64 上界低一档
+ *
+ * 这个量级上 f64 的 ulp 是 `2^971`。留这一档是为了让 HUD 严格在用户内容之上 ——
+ * 等 z 时谁在上取决于提交顺序（覆盖层比 UI 图层先建），不保险。
+ */
+const GPU_Z_TOP_VALUE = GPU_Z_MAX_VALUE - 2 ** 971;
+/**
+ * HUD（帧率 / 时间）的 z：直接压 f64 上界
  *
  * 谱面里的 `zIndex` 是用户写的，见过有人填 1e9、1e30 这种量级；只要 HUD 在
- * 一个普通整数上，就会被人压住，而 HUD 应该是"永远最上层"。所以这里取 f32
- * 能表示的最大有限值，用户传什么都在它下面（`setDrawZ` 里还会把越界的夹回来）。
+ * 一个普通整数上，就会被人压住，而 HUD 应该是"永远最上层"。
  */
-const GPU_Z_HUD = GPU_Z_F32_MAX;
-/**
- * 用户 `zIndex` 的上界：比 HUD 低一个 f32 ulp（这个量级上的间隔是 2^104）。
- *
- * 夹到 `GPU_Z_F32_MAX` 也能防住 Infinity，但那样极端值会和 HUD 等 z，
- * 而等 z 时谁在上取决于提交顺序（覆盖层比 UI 图层先建），不保险。
- */
-const GPU_Z_USER_MAX = GPU_Z_F32_MAX - 2 ** 104;
+const GPU_Z_HUD = GPU_Z_MAX_VALUE;
 /** 17 贴图边框 / 线号 / 曲线（调试） */
 const GPU_Z_DEBUG = 17;
 const GPU_Z_MAX = 18;
