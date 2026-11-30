@@ -2941,9 +2941,6 @@ export class Player extends EventTarget {
         context.fillStyle = "#0008";
         context.fillRect(-27000, -18000, 54000, 36000);
 
-        // 背景视频压在底图之上、判定线之下
-        this.setDrawZ(context, GPU_Z_VIDEO);
-
         // 注意这里是同步的：视频帧要在这之前用 prepareVideo() 等好
         (() => {
             if (!chart.video) {
@@ -2967,11 +2964,53 @@ export class Player extends EventTarget {
             if (!fr) {
                 return;
             }
+            /*
+             * PZP 的视频增强：
+             * - `zIndex` 决定这一段的层级，缺省是背景视频那一层（压在底图之上、判定线之下）
+             * - `attach` 把视频钉到某条判定线上：位置/旋转/透明度/色调按因子跟随，
+             *   scaleX/scaleY 按各自的 mode 跟随（0 不跟 / 1 缩放 / 2 裁剪）
+             *
+             * 裁剪（mode 2）在 GPU 图层上没有 clip 支持，这里按「缩放」处理 —— 见下方注释。
+             */
+            const attach = videoNode.attach;
+            const attachedLine = attach && attach.line >= 0 && attach.line < chart.judgeLines.length
+                ? chart.judgeLines[attach.line]
+                : null;
+
             // 注意 save/restore 必须配对：GPU 模式下 tint 也在状态机里，
             // 提前 return 会把 dim/alpha 泄漏到后面的判定线和音符上
             context.save()
-            context.globalAlpha = alpha; // 不用除以255
+            this.setDrawZ(context, videoNode.zIndex ?? GPU_Z_VIDEO);
+            const alphaFactor = attach?.alphaFactor ?? 1;
+            context.globalAlpha = alpha
+                * (attachedLine ? attachedLine.alpha / 255 : 1)
+                * alphaFactor;
             tinter.setDim(context, dim);
+            const tintFactor = attach?.tintFactor ?? 1;
+            if (attachedLine && tintFactor !== 0) {
+                const color = attachedLine.color;
+                tinter.setTint(context, [
+                    color[0] * tintFactor,
+                    color[1] * tintFactor,
+                    color[2] * tintFactor,
+                ]);
+            }
+            if (attachedLine && attach) {
+                // 和 renderLine 同一个坐标系：谱面 y 向上，最后再翻回来让图片正着
+                const scaleX = (attach.scaleXMode ?? 0) === 0 ? 1 : attachedLine.scaleX;
+                const scaleY = (attach.scaleYMode ?? 0) === 0 ? 1 : attachedLine.scaleY;
+                context.setTransform(
+                    this.baseMatrix
+                        .translate(
+                            attachedLine.transformedX * (attach.positionXFactor ?? 1),
+                            attachedLine.transformedY * (attach.positionYFactor ?? 1),
+                        )
+                        .scale(1, -1)
+                        .rotate(-attachedLine.rotate * (attach.rotationFactor ?? 1))
+                        .scale(scaleX, scaleY * this.heightRatio)
+                        .scale(1, -1)
+                );
+            }
             const origWidth = fr.displayWidth;
             const origHeight = fr.displayHeight;
             switch (videoScale) {
@@ -2993,7 +3032,9 @@ export class Player extends EventTarget {
                     context.drawImage(fr, -w / 2, -h / 2, w, h);
                 }
             }
-            
+            if (attachedLine && tintFactor !== 0) {
+                tinter.clearTint(context);
+            }
             context.restore()
         })();
 
@@ -3395,17 +3436,34 @@ export class Player extends EventTarget {
         const transformedY = judgeLine.transformedY;
         const mat = this.baseMatrix.transform(myMatrix).scale(1, -1)
         context.setTransform(mat);
-        this.layers[HOLD_LAYER][1].setTransform(mat);
-        this.layers[DRAG_LAYER][1].setTransform(mat);
-        this.layers[TAP_LAYER][1].setTransform(mat);
-        this.layers[FLICK_LAYER][1].setTransform(mat);
-        this.layers[TEXTURE_BOUNDS_LAYER][1].setTransform(mat);
 
         // Draw Line
         const scaleX = judgeLine.extendedLayer.scaleX.getValueAtBySecs(beats, seconds, timeCalculator);
         const scaleY = judgeLine.extendedLayer.scaleY.getValueAtBySecs(beats, seconds, timeCalculator);
         judgeLine.scaleX = scaleX;
         judgeLine.scaleY = scaleY;
+
+        /*
+         * PZP 的 `scaleOnNotes`：
+         *
+         * - 0：音符完全不受 scaleX 影响（Phigros 原版行为）
+         * - 1：音符层的横轴跟着 scaleX 一起缩放（位置和宽度都变）
+         * - 2：裁剪 —— 位置不动，只画落在线自身（缩放后）横向范围内的音符。
+         *      GPU 图层没有 clip，做不到把跨界音符"切一半"，所以这里是整颗地取舍，
+         *      真正意义上的裁剪要等图层支持 clip。
+         */
+        const noteMat = judgeLine.scaleOnNotes === 1 ? mat.scale(scaleX, 1) : mat;
+        this.layers[HOLD_LAYER][1].setTransform(noteMat);
+        this.layers[DRAG_LAYER][1].setTransform(noteMat);
+        this.layers[TAP_LAYER][1].setTransform(noteMat);
+        this.layers[FLICK_LAYER][1].setTransform(noteMat);
+        this.layers[TEXTURE_BOUNDS_LAYER][1].setTransform(mat);
+        this.noteClipSpanX = judgeLine.scaleOnNotes === 2
+            ? [
+                -BASE_LINE_LENGTH * judgeLine.anchor[0] * scaleX,
+                BASE_LINE_LENGTH * (1 - judgeLine.anchor[0]) * scaleX,
+            ]
+            : null;
         const anchor = judgeLine.anchor;
         // console.log(scaleX, scaleY, anchor)
 
@@ -3882,6 +3940,14 @@ export class Player extends EventTarget {
         let length = endpositionY - positionY
         const size = this.noteSize * note.size;
         const half = size / 2;
+        /*
+         * `scaleOnNotes = 2`（裁剪）：位置不动，只画落在线自身横向范围内的音符。
+         * GPU 图层没有 clip，跨界音符做不到"切一半"，这里整颗取舍。
+         */
+        const clipSpan = this.noteClipSpanX;
+        if (clipSpan && (positionX + half < clipSpan[0] || positionX - half > clipSpan[1])) {
+            return;
+        }
         const opac = note.alpha < 255
         context.save();
         // PZP 的 zIndex：设置了就画到那一层，没设置就用音符类型对应的默认层
@@ -4116,6 +4182,14 @@ export class Player extends EventTarget {
 
     /** 本帧每条判定线的 z（`assignLineZ()` 每帧重建） */
     private readonly lineZ = new Map<JudgeLine, number>();
+
+    /**
+     * 当前正在渲染的那条线的横向可见范围（谱面坐标）
+     *
+     * 只有 `scaleOnNotes === 2` 时才有值，`renderNote` 用它做"裁剪"。
+     * 一条线的音符是连续渲染的，所以用字段传递是安全的。
+     */
+    private noteClipSpanX: [number, number] | null = null;
 
     /**
      * 临时给接下来的绘制指定 z（PZP 的 `zIndex` / `zIndexHitEffects`）。
