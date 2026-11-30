@@ -113,10 +113,30 @@ const TEXTURE_BOUNDS_LAYER = 8;
 const NOTE_TYPE_LAYER_MAP = [null, TAP_LAYER, HOLD_LAYER, FLICK_LAYER, DRAG_LAYER]
 /**
  * GPU 模式：图层下标直接当 z 用。
- * 0 是底图/判定线，3~8 是音符层，9 是谱面自己的 UI（combo/进度条/曲名/线号/曲线），
- * 10 是只放帧率和时间的覆盖层 —— 它永远不进特效区间。
+ *
+ * ```
+ * 0       底图（模糊背景 + 压暗）
+ * 1       背景视频
+ * [2, 3)  判定线（没有 zIndex 的线按 zOrder 排序后等间距分槽）
+ * 3~6     hold / drag / tap / flick 音符层
+ * 7       打击特效
+ * 8       贴图边框（调试）
+ * 9       谱面自己的 UI（combo/进度条/曲名/线号/曲线）
+ * 10      只放帧率和时间的覆盖层 —— 它永远不进特效区间
+ * ```
+ *
+ * 判定线不能和底图共用 0：谱师写 `zIndex: 2` 时希望它压在背景和视频之上，
+ * 而背景视频是 1。所以底图/视频各占一个整数，线挤在 [2, 3) 里。
  */
 const GPU_Z_BASE = 0;
+/** 底图 */
+const GPU_Z_BACKGROUND = 0;
+/** 背景视频 */
+const GPU_Z_VIDEO = 1;
+/** 判定线 z 区间的下界（含） */
+const GPU_Z_LINE_BASE = 2;
+/** 判定线 z 区间的上界（不含） */
+const GPU_Z_LINE_TOP = 3;
 const CHART_UI_LAYER = 9;
 const GPU_Z_UI = CHART_UI_LAYER;
 const GPU_Z_OVERLAY = 10;
@@ -960,10 +980,15 @@ export class Player extends EventTarget {
             // 虽然还要加个图片，但是如果不clear，在Node环境下，会泄漏很多内存
             context.clearRect(-STANDARD_WIDTH, -height, STANDARD_WIDTH * 2, height * 2);
         }
+        // 底图固定在最底层；判定线从 2 开始，所以底图不能跟线共用 z=0
+        this.setDrawZ(context, GPU_Z_BACKGROUND);
         context.drawImage(this.blurredBackground, -STANDARD_WIDTH / 2, -hh, STANDARD_WIDTH, height);
         // 涂灰色（背景变暗）
         context.fillStyle = "#0008";
         context.fillRect(-27000, -18000, 54000, 36000);
+
+        // 背景视频压在底图之上、判定线之下
+        this.setDrawZ(context, GPU_Z_VIDEO);
 
         // 注意这里是同步的：视频帧要在这之前用 prepareVideo() 等好
         (() => {
@@ -1037,6 +1062,8 @@ export class Player extends EventTarget {
 
         
         // console.log("rendering")
+        // 每帧重算一次判定线的 z：谱面可能刚被编辑过
+        this.assignLineZ();
         const lineQueue = [...chart.judgeLines].sort((a, b) => (a.zOrder ?? 0) - (b.zOrder ?? 0));
         for (let line of this.chart.orphanLines) {
             this.precalculate(identity.translate(STANDARD_WIDTH / 2, hh).scale(1, -this.heightRatio), line, renderingBeats, renderingTime);
@@ -1342,8 +1369,9 @@ export class Player extends EventTarget {
     }
     renderLine(judgeLine: JudgeLine, beats: number, seconds: number) {
         const context = this.context;
-        // PZP 的 zIndex：设置了就把这条线画到那一层（覆盖 zOrder）；调用方已经 save/restore
-        this.setDrawZ(context, judgeLine.zIndex);
+        // PZP 的 zIndex 优先；没写就用 assignLineZ() 按 zOrder 分到的槽位。
+        // 调用方已经 save/restore，所以这里的 z 不会漏到下一处绘制
+        this.setDrawZ(context, judgeLine.zIndex ?? this.lineZ.get(judgeLine));
         const respack = this.respack;
         const timeCalculator = this.chart.timeCalculator;
         const alpha = judgeLine.alpha;
