@@ -66,6 +66,8 @@ export interface FlushStats {
     batches: number;
     /** 这一帧真正跑了的特效着色器趟数（blur 这种两趟的算 2；贴回画布不算） */
     effects: number;
+    /** 被 {@linkcode AnyGPUContext2D.debugZRange} 滤掉的实例数（没设过滤时恒为 0） */
+    skipped: number;
 }
 
 /* ------------------------------------------------------------------ *
@@ -2351,6 +2353,17 @@ export class AnyGPUContext2D {
     private readonly compiledShaders = new Map<EffectShader, CompiledEffect>();
     /** 这一帧的特效区间树（每帧只收一个根区间，结构由调用方组装好） */
     private effectRoot: EffectRange | null = null;
+    /**
+     * 调试用：只画 z 落在这个区间里的内容（左闭右开），`null` 表示不过滤
+     *
+     * 过滤发生在合批之前、特效分区之前，所以剩下的内容**照常过着色器**——
+     * 想单独看某一层被某个 effect 处理成什么样时，把它设成那一层的区间即可，
+     * 比如 `gpu.debugZRange = [8, 9)` 只看暂停按钮那一层。
+     *
+     * 被滤掉的实例不会产生离屏渲染（空区间直接跳过），代价基本为零。
+     * 注意它只作用于 `flush()` 的绘制，不影响状态机、也不影响图层记录。
+     */
+    debugZRange: [number, number] | null = null;
     /** 后处理用的离屏纹理池：按需增长，用完归还，下一帧接着用 */
     private targetPool: unknown[] = [];
     /** 池子里当前已占用的数量（LIFO 归还） */
@@ -2681,23 +2694,52 @@ export class AnyGPUContext2D {
         this.backend.beginFrame(width, height, this.range, this.clearColor);
         this.effectPasses = 0;
 
-        let total = 0;
+        let recorded = 0;
         let batches = 0;
-        for (const layer of this.layerList) total += layer.buffer.count;
+        for (const layer of this.layerList) recorded += layer.buffer.count;
 
-        if (total > 0) {
-            const combined = this.ensure(this.combinedScratch, total * INSTANCE_FLOATS);
+        // 合批后的实例数。调试过滤会把它压得比 `recorded` 小
+        let total = 0;
+        const textures: (Texture | null)[] = new Array(recorded);
+
+        if (recorded > 0) {
+            const combined = this.ensure(this.combinedScratch, recorded * INSTANCE_FLOATS);
             this.combinedScratch = combined;
 
-            const textures: (Texture | null)[] = new Array(total);
-            let index = 0;
+            /*
+             * 只保留 z 落在 debugZRange 里的实例。
+             *
+             * 放在合批之前（也就是特效分区之前），这样被滤掉的实例根本不参与
+             * 排序和离屏渲染，而留下来的照常走特效链。
+             */
+            const filter = this.debugZRange;
             for (const layer of this.layerList) {
                 const count = layer.buffer.count;
                 if (count === 0) continue;
-                combined.set(layer.buffer.floats.subarray(0, count * INSTANCE_FLOATS), index * INSTANCE_FLOATS);
-                for (let i = 0; i < count; i++) textures[index + i] = layer.buffer.textures[i] ?? null;
-                index += count;
+                const floats = layer.buffer.floats;
+                if (!filter) {
+                    // 没有调试过滤时保持原来的整块拷贝，不改热路径
+                    combined.set(floats.subarray(0, count * INSTANCE_FLOATS), total * INSTANCE_FLOATS);
+                    for (let i = 0; i < count; i++) textures[total + i] = layer.buffer.textures[i] ?? null;
+                    total += count;
+                    continue;
+                }
+                for (let i = 0; i < count; i++) {
+                    const source = i * INSTANCE_FLOATS;
+                    const z = floats[source + OFFSET_Z]!;
+                    if (!(z >= filter[0] && z < filter[1])) continue;
+                    combined.set(
+                        floats.subarray(source, source + INSTANCE_FLOATS),
+                        total * INSTANCE_FLOATS
+                    );
+                    textures[total] = layer.buffer.textures[i] ?? null;
+                    total++;
+                }
             }
+        }
+
+        if (total > 0) {
+            const combined = this.combinedScratch;
 
             // z 稳定排序：同 z 的绘制保持记录顺序
             const order = new Array<number>(total);
@@ -2739,7 +2781,7 @@ export class AnyGPUContext2D {
         // 必须在 endFrame 之后：本帧可能还有实例引用着它们。
         this.sweepTextures();
 
-        return { instances: total, batches, effects: this.effectPasses };
+        return { instances: total, batches, effects: this.effectPasses, skipped: recorded - total };
     }
 
     /** 把 [first, first + count) 按「纹理 + 混合模式」切批，画进 target */

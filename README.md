@@ -153,6 +153,7 @@ gpu.flush();                    // 排序 + 合批 + 实例化绘制，并清空
 - 图层的 API 与 `CanvasRenderingContext2D` 基本一致，另外多了 `tint` 和 `z`
 - 绘制全部是延迟的，`flush()` 时才提交；同一帧内按 z **稳定排序**，z 相同则保持记录顺序
 - z 的归一化完全在着色器里做：顶点着色器只收 `zMin` 和 `1/(zMax-zMin)`，CPU 侧不碰归一化后的值
+- 调试时可以用 `gpu.debugZRange = [from, to)` 只画这段 z 的内容（左闭右开，`null` 关掉）；过滤发生在合批之前，剩下的内容照常走特效链，`flush()` 返回的 `skipped` 是被滤掉的实例数
 - 每个图层、每个绘制实例都可以使用不同的纹理与混合模式（`source-over` / `destination-out` / `lighter`），连续的相同组合会被合成一次 draw call
 
 已知取舍：不支持渐变、pattern、阴影、`clip`、`Path2D`；自相交多边形按简单多边形三角化；描边拐角用方补角近似，半透明描边重叠处会被叠加两次。
