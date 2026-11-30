@@ -1770,8 +1770,6 @@ export interface PlayerOptions {
     renderer?: RendererPreference;
     /** 复用外部创建好的 GPUDevice（仅 WebGPU 有效） */
     device?: unknown;
-    /** GPU 图层的 z 范围，默认 `[0, 10]` */
-    zRange?: [number, number];
     /**
      * 播放时是否**严格等背景视频解码**，默认 `false`
      *
@@ -2255,7 +2253,6 @@ export class Player extends EventTarget {
                     canvas,
                     // 'webgl1' 就只试 WebGL 1；其余交给 auto（WebGPU 失败会自动退 WebGL 1）
                     backend: preference === "webgl1" ? "webgl1" : "auto",
-                    zRange: options.zRange ?? [0, GPU_Z_MAX],
                     clearColor: [0, 0, 0, 0],
                     device: options.device,
                 });
