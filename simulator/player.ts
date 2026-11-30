@@ -1210,8 +1210,27 @@ const GPU_Z_UI_BAR = 13;
 const GPU_Z_UI_TITLE = 14;
 /** 15 等级名称与难度 */
 const GPU_Z_UI_LEVEL = 15;
-/** 16 只放帧率和时间的覆盖层 */
-const GPU_Z_OVERLAY = 16;
+/**
+ * 16 是 global 特效的范围上界（不含）。
+ *
+ * HUD 本身不在这——它在 {@linkcode GPU_Z_HUD}。
+ */
+const GPU_Z_EFFECT_TOP = 16;
+/**
+ * f32 的上界。
+ *
+ * 实例缓冲里 z 是 float32：超过它的值会被舍入成 Infinity，而 `flush` 的排序是
+ * `z_a - z_b`，两个 Infinity 相减得到 NaN，整帧的顺序就乱了。
+ */
+const GPU_Z_F32_MAX = 3.4028234663852886e38;
+/**
+ * HUD（帧率 / 时间）的 z：直接压 f32 上界
+ *
+ * 谱面里的 `zIndex` 是用户写的，见过有人填 1e9、1e30 这种量级；只要 HUD 在
+ * 一个普通整数上，就会被人压住，而 HUD 应该是"永远最上层"。所以这里取 f32
+ * 能表示的最大有限值，用户传什么都在它下面（`setDrawZ` 里还会把越界的夹回来）。
+ */
+const GPU_Z_HUD = GPU_Z_F32_MAX;
 /** 17 贴图边框 / 线号 / 曲线（调试） */
 const GPU_Z_DEBUG = 17;
 const GPU_Z_MAX = 18;
@@ -2102,7 +2121,8 @@ export class Player extends EventTarget {
         if (this.gpu) {
             // 图层直接就是 GPU 图层，按 z 排序，不再需要中间画布
             this.context = this.gpu.createLayer(GPU_Z_BASE);
-            this.overlayContext = this.gpu.createLayer(GPU_Z_OVERLAY);
+            // HUD 直接压在 f32 上界：用户传多大的 zIndex 都翻不上去
+            this.overlayContext = this.gpu.createLayer(GPU_Z_HUD);
             for (const index of NO_LAYER_INDICES) {
                 this.layers[index] = [null, this.gpu.createLayer(index)];
             }
@@ -3852,16 +3872,16 @@ export class Player extends EventTarget {
      *
      * 每个特效的作用范围（Z 轴）：
      *
-     * - `global: true` → `[0, GPU_Z_OVERLAY)`，即谱面 + 谱面 UI，
-     *   但**永远不含**只放帧率/时间的覆盖层；此时 `targetRange` 无效；
+     * - `global: true` → `[0, GPU_Z_EFFECT_TOP)`，即谱面 + 谱面 UI，
+     *   但**永远不含** HUD（它在 f32 上界上）；此时 `targetRange` 无效；
      * - 带 `targetRange`（PhiZone Player 的扩展）→ `[minZIndex, maxZIndex)`，
-     *   并夹到 `[0, GPU_Z_UI)`，不会伸进覆盖层；
+     *   并夹到 `[0, GPU_Z_UI)`，不会伸进 UI；
      * - 都没有 → `[0, GPU_Z_UI)`，谱面自己的 UI 不受影响。
      *
      * 同一时刻可能有多个特效的范围交叠，这里**把区间组装成一棵树**再交给
      * context（一帧只传一个根区间，context 不碰嵌套关系）：
      *
-     * - 根区间是 `[0, GPU_Z_OVERLAY)` 上的 no-op，普通特效作为子树挂进去；
+     * - 根区间是 `[0, GPU_Z_EFFECT_TOP)` 上的 no-op，普通特效作为子树挂进去；
      * - global 特效就是根的 `chain`，包住所有窗口，最后整块跑一遍；
      * - 一层包住另一层 → 嵌进去，内层只处理自己那段 z，结果交给外层继续处理；
      * - 相交但互不包含 → 非法组合，丢掉其中一个并计数（右上角显示）。
@@ -3900,7 +3920,7 @@ export class Player extends EventTarget {
             // 写了的按谱面的来，但仍然不允许伸进只放帧率/时间的覆盖层
             const range = effect.targetRange;
             const from = Math.max(GPU_Z_BASE, range ? range.minZIndex : GPU_Z_BASE);
-            const to = Math.min(range ? GPU_Z_OVERLAY : GPU_Z_UI, range ? range.maxZIndex : GPU_Z_UI);
+            const to = Math.min(range ? GPU_Z_EFFECT_TOP : GPU_Z_UI, range ? range.maxZIndex : GPU_Z_UI);
             // 整段都在覆盖层上就直接忽略
             if (!(to > from)) continue;
             windows.push({ from, to, exclusive: range?.exclusive === true, chain });
@@ -3916,7 +3936,7 @@ export class Player extends EventTarget {
 
         // 根区间：整条 z 轴、本体是 no-op，普通特效都作为子树挂进去。
         // global 特效就是根自己的链 —— 它包住所有窗口，自然最后整块跑一遍
-        const root: EffectRange = { from: GPU_Z_BASE, to: GPU_Z_OVERLAY, chain: [], children: [] };
+        const root: EffectRange = { from: GPU_Z_BASE, to: GPU_Z_EFFECT_TOP, chain: [], children: [] };
 
         // exclusive 的先插，非法相交时它留下；其余按声明顺序（sort 是稳定的），先写的留下
         windows.sort((a, b) => Number(b.exclusive) - Number(a.exclusive));
@@ -3947,7 +3967,16 @@ export class Player extends EventTarget {
      */
     setDrawZ(context: PlayContext2D, z: number | undefined) {
         if (!this.gpu || z === undefined) return;
-        (context as unknown as { z: number }).z = z;
+        /*
+         * 用户写的 `zIndex` 可能大得离谱（见过 1e9，也可能有人直接写 Infinity）：
+         * 实例缓冲里 z 是 float32，超过上界会被舍入成 Infinity，两个 Infinity 相减
+         * 得到 NaN，`flush` 的排序就乱了；而且 HUD 正压在上界上，越界值会把它顶下去。
+         * 所以统一夹回 f32 范围内 —— 夹到上界的值与 HUD 等 z，而 HUD 是本帧最后
+         * 提交的，仍然画在它上面。
+         */
+        (context as unknown as { z: number }).z = Number.isNaN(z)
+            ? 0
+            : Math.min(GPU_Z_F32_MAX, Math.max(-GPU_Z_F32_MAX, z));
     }
 
     /**

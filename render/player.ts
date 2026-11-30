@@ -167,8 +167,27 @@ const GPU_Z_UI_BAR = 13;
 const GPU_Z_UI_TITLE = 14;
 /** 15 等级名称与难度 */
 const GPU_Z_UI_LEVEL = 15;
-/** 16 只放帧率和时间的覆盖层 */
-const GPU_Z_OVERLAY = 16;
+/**
+ * 16 是 global 特效的范围上界（不含）。
+ *
+ * HUD 本身不在这——它在 {@linkcode GPU_Z_HUD}。
+ */
+const GPU_Z_EFFECT_TOP = 16;
+/**
+ * f32 的上界。
+ *
+ * 实例缓冲里 z 是 float32：超过它的值会被舍入成 Infinity，而 `flush` 的排序是
+ * `z_a - z_b`，两个 Infinity 相减得到 NaN，整帧的顺序就乱了。
+ */
+const GPU_Z_F32_MAX = 3.4028234663852886e38;
+/**
+ * HUD（帧率 / 时间）的 z：直接压 f32 上界
+ *
+ * 谱面里的 `zIndex` 是用户写的，见过有人填 1e9、1e30 这种量级；只要 HUD 在
+ * 一个普通整数上，就会被人压住，而 HUD 应该是"永远最上层"。所以这里取 f32
+ * 能表示的最大有限值，用户传什么都在它下面（`setDrawZ` 里还会把越界的夹回来）。
+ */
+const GPU_Z_HUD = GPU_Z_F32_MAX;
 /** 17 贴图边框 / 线号 / 曲线（调试） */
 const GPU_Z_DEBUG = 17;
 const GPU_Z_MAX = 18;
@@ -503,7 +522,8 @@ export class Player extends EventTarget {
         if (this.gpu) {
             // 图层直接就是 GPU 图层，按 z 排序，不再需要中间画布
             this.context = this.gpu.createLayer(GPU_Z_BASE);
-            this.overlayContext = this.gpu.createLayer(GPU_Z_OVERLAY);
+            // HUD 直接压在 f32 上界：用户传多大的 zIndex 都翻不上去
+            this.overlayContext = this.gpu.createLayer(GPU_Z_HUD);
             for (const index of NO_LAYER_INDICES) {
                 this.layers[index] = [null, this.gpu.createLayer(index)];
             }
