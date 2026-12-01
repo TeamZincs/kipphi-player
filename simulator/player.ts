@@ -2900,61 +2900,97 @@ export class Player extends EventTarget {
              * 乘成完全透明 —— Nap 的第二个视频就是 `alphaFactor: 0`：attach 还没
              * 实现时它按整屏铺、能正常显示，实现之后直接消失了。所以 0 一律当 1。
              */
-            const alphaFactor = attach?.alphaFactor || 1;
-            context.globalAlpha = alpha
-                * (attachedLine ? attachedLine.alpha / 255 : 1)
-                * alphaFactor;
+            /*
+             * 透明度：PZP 的 `Video.update` 每帧都会用视频自己的 alpha 覆盖
+             * `updateAttach` 算出来的那一个（line 先更新、video 后更新），
+             * 所以 `alphaFactor` / 线的 alpha 实际上都不生效 —— 这里照可观测量实现。
+             */
+            context.globalAlpha = alpha;
             tinter.setDim(context, dim);
+            // 色调：PZP 是"按 tintFactor 从白色往线的颜色插值"，0 = 不上色
             const tintFactor = attach?.tintFactor ?? 1;
             if (attachedLine && tintFactor !== 0) {
                 const color = attachedLine.color;
                 tinter.setTint(context, [
-                    color[0] * tintFactor,
-                    color[1] * tintFactor,
-                    color[2] * tintFactor,
+                    color[0] * tintFactor + 255 * (1 - tintFactor),
+                    color[1] * tintFactor + 255 * (1 - tintFactor),
+                    color[2] * tintFactor + 255 * (1 - tintFactor),
                 ]);
             }
             /*
-             * 附着时**和判定线贴图用同一套坐标系**：
+             * 附着时的位置/旋转，完全照 PZP 的 `Video.updateAttach`：
              *
-             *   baseMatrix ∘ renderMatrix ∘ scale(1, -1)
+             *   位置 = 屏幕中心 + 线的世界坐标 × positionX/YFactor
+             *   旋转 = -线的旋转 × rotationFactor
              *
-             * `renderMatrix` 是 precalculate 算好的（含父线链、居中、视口比例），
-             * 所以线上写多少 x/y/旋转，视频就跟着到哪儿 —— 之前这里用 baseMatrix
-             * 自己拼，漏掉了"居中"那一层平移，视频才会跑到画布左上角。
-             *
-             * 位置/旋转因子按 1 处理（谱面里 0 表示没填）。
+             * 因子是 `?? 1`，**0 就是 0**（"不跟随"）—— Nap 那个 attach 全写 0，
+             * 所以在 PZP 里它其实钉在屏幕中心、不跟 2 号线走。之前我用线的矩阵
+             * 直接当视频的坐标系，两个问题一起犯了：既没算居中（跑到左上角），
+             * 又把 0 当成"跟随"。
              */
             if (attachedLine) {
-                context.setTransform(this.baseMatrix.transform(attachedLine.renderMatrix).scale(1, -1));
-                const scaleX = (attach?.scaleXMode ?? 0) === 0 ? 1
-                    : attachedLine.extendedLayer.scaleX.getValueAtBySecs(renderingBeats, renderingTime, timeCalculator);
-                const scaleY = (attach?.scaleYMode ?? 0) === 0 ? 1
-                    : attachedLine.extendedLayer.scaleY.getValueAtBySecs(renderingBeats, renderingTime, timeCalculator);
-                context.scale(scaleX, scaleY);
+                const positionXFactor = attach?.positionXFactor ?? 1;
+                const positionYFactor = attach?.positionYFactor ?? 1;
+                const rotationFactor = attach?.rotationFactor ?? 1;
+                // 世界坐标（设备像素）换回谱面单位；谱面 y 向上，屏幕 y 向下
+                const worldX = (attachedLine.transformedX - STANDARD_WIDTH / 2) / this.heightRatio;
+                const worldY = (hh - attachedLine.transformedY) / this.heightRatio;
+                context.setTransform(this.baseMatrix);
+                context.translate(
+                    STANDARD_WIDTH / 2 + worldX * positionXFactor,
+                    hh - worldY * positionYFactor,
+                );
+                context.rotate(-attachedLine.rotate * rotationFactor);
             }
-            // 贴图是按 anchor 定位的，附着视频跟着它走（没附着时就是屏幕居中）
-            const anchor = attachedLine ? attachedLine.anchor : [0.5, 0.5] as const;
             const origWidth = fr.displayWidth;
             const origHeight = fr.displayHeight;
+            /** 视频在屏幕上的宽高（按 scale 模式算好，后面统一画） */
+            let drawWidth = STANDARD_WIDTH;
+            let drawHeight = height;
             switch (videoScale) {
-                case VideoScale.cropCenter:{
+                case VideoScale.cropCenter: {
                     const ratio = (origWidth / origHeight) > (STANDARD_WIDTH / height) ? (height / origHeight) : (STANDARD_WIDTH / origWidth);
-                    const h = origHeight * ratio;
-                    const w = origWidth * ratio;
-                    context.drawImage(fr, -w * anchor[0], -h * anchor[1], w, h);
+                    drawHeight = origHeight * ratio;
+                    drawWidth = origWidth * ratio;
                     break;
                 }
-                case VideoScale.fit:{
-                    context.drawImage(fr, -STANDARD_WIDTH * anchor[0], -height * anchor[1], STANDARD_WIDTH, height);
+                case VideoScale.fit:
                     break;
-                }
-                case VideoScale.inside:{
+                case VideoScale.inside: {
                     const ratio = (origWidth / origHeight) < (STANDARD_WIDTH / height) ? (height / origHeight) : (STANDARD_WIDTH / origWidth);
-                    const h = origHeight * ratio;
-                    const w = origWidth * ratio;
-                    context.drawImage(fr, -w * anchor[0], -h * anchor[1], w, h);
+                    drawHeight = origHeight * ratio;
+                    drawWidth = origWidth * ratio;
+                    break;
                 }
+            }
+            if (attachedLine && attach) {
+                /*
+                 * PZP 用 mask 裁视频：scaleXMode 2 → 裁到"线的显示宽度"，
+                 * 3 → 裁到 宽度×scaleX；scaleYMode 2 → 高度×scaleY。
+                 * 我们没有 mask，用 drawImage 的源矩形把中间那块裁出来，效果等价
+                 * （只对轴对齐的情况成立，附着视频正好是轴对齐的）。
+                 */
+                const lineScaleX = attach.scaleXMode === 0 ? 1 : attachedLine.scaleX;
+                const lineScaleY = attach.scaleYMode === 0 ? 1 : attachedLine.scaleY;
+                const lineWidth = BASE_LINE_LENGTH * lineScaleX * this.ratio;
+                const limitWidth = attach.scaleXMode === 2 ? lineWidth
+                    : attach.scaleXMode === 3 ? drawWidth * lineScaleX
+                    : drawWidth;
+                const limitHeight = attach.scaleYMode === 2 ? drawHeight * lineScaleY : drawHeight;
+                const visibleWidth = Math.min(drawWidth, limitWidth);
+                const visibleHeight = Math.min(drawHeight, limitHeight);
+                const sourceWidth = origWidth * (visibleWidth / drawWidth);
+                const sourceHeight = origHeight * (visibleHeight / drawHeight);
+                context.drawImage(
+                    fr,
+                    (origWidth - sourceWidth) / 2, (origHeight - sourceHeight) / 2,
+                    sourceWidth, sourceHeight,
+                    -visibleWidth / 2, -visibleHeight / 2,
+                    visibleWidth, visibleHeight,
+                );
+            } else {
+                // 没有附着：整屏铺，和以前一样以屏幕中心为锚
+                context.drawImage(fr, -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
             }
             if (attachedLine && tintFactor !== 0) {
                 tinter.clearTint(context);
@@ -3389,7 +3425,8 @@ export class Player extends EventTarget {
          */
         const hiddenForVideo = judgeLine === this.attachedVideoLine;
 
-        if (hasText && alpha > 0 && !hiddenForVideo) {
+        // 文字不受影响：PZP 只隐藏线本身的精灵（贴图 / line.png）
+        if (hasText && alpha > 0) {
             const textContent = judgeLine.extendedLayer.text.getValueAtBySecs(beats, seconds, timeCalculator) as string;
             context.save();
             context.fillStyle = rgba(...judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [255, 255, 255], alpha);
