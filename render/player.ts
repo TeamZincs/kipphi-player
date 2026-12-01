@@ -1079,7 +1079,13 @@ export class Player extends EventTarget {
             // 提前 return 会把 dim/alpha 泄漏到后面的判定线和音符上
             context.save()
             this.setDrawZ(context, videoNode.zIndex ?? GPU_Z_VIDEO);
-            const alphaFactor = attach?.alphaFactor ?? 1;
+            /*
+             * `alphaFactor` 是"与线的透明度相乘"的系数。谱面里 0 表示**没填**
+             * （PZP 的编辑器会把没设置的数值因子写成 0），照字面乘会把整段视频
+             * 乘成完全透明 —— Nap 的第二个视频就是 `alphaFactor: 0`：attach 还没
+             * 实现时它按整屏铺、能正常显示，实现之后直接消失了。所以 0 一律当 1。
+             */
+            const alphaFactor = attach?.alphaFactor || 1;
             context.globalAlpha = alpha
                 * (attachedLine ? attachedLine.alpha / 255 : 1)
                 * alphaFactor;
