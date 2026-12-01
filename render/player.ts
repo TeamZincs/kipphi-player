@@ -1039,6 +1039,24 @@ export class Player extends EventTarget {
         context.fillStyle = "#0008";
         context.fillRect(-27000, -18000, 54000, 36000);
 
+        /*
+         * 被视频附着的判定线：本帧要"当作贴图"用，所以必须在画视频之前
+         * precalculate —— 视频用的是那条线的 `renderMatrix`（含父线链），
+         * 正常流程里 precalculate 排在视频之后（lineQueue 那一轮）。
+         * 顺带：这条线不能被"空线优化"跳过，否则 renderMatrix 是上一帧的陈旧值。
+         */
+        const activeVideoNode = chart.video ? chart.video.name.getNodeAt(renderingBeats) : null;
+        const attachIndex = activeVideoNode?.attach?.line;
+        this.attachedVideoLine = attachIndex === undefined || attachIndex === null
+            ? null
+            : (chart.judgeLines.find(line => line.id === attachIndex) ?? chart.judgeLines[attachIndex] ?? null);
+        for (const line of this.chart.orphanLines) {
+            this.precalculate(
+                identity.translate(STANDARD_WIDTH / 2, hh).scale(1, -this.heightRatio),
+                line, renderingBeats, renderingTime
+            );
+        }
+
         // 注意这里是同步的：视频帧要在这之前用 prepareVideo() 等好
         (() => {
             if (!chart.video) {
@@ -1071,9 +1089,8 @@ export class Player extends EventTarget {
              * 裁剪（mode 2）在 GPU 图层上没有 clip 支持，这里按「缩放」处理 —— 见下方注释。
              */
             const attach = videoNode.attach;
-            const attachedLine = attach && attach.line >= 0 && attach.line < chart.judgeLines.length
-                ? chart.judgeLines[attach.line]
-                : null;
+            // 画视频之前就算好了（那条线已经 precalculate 过）
+            const attachedLine = this.attachedVideoLine;
 
             // 注意 save/restore 必须配对：GPU 模式下 tint 也在状态机里，
             // 提前 return 会把 dim/alpha 泄漏到后面的判定线和音符上
@@ -1099,22 +1116,27 @@ export class Player extends EventTarget {
                     color[2] * tintFactor,
                 ]);
             }
-            if (attachedLine && attach) {
-                // 和 renderLine 同一个坐标系：谱面 y 向上，最后再翻回来让图片正着
-                const scaleX = (attach.scaleXMode ?? 0) === 0 ? 1 : attachedLine.scaleX;
-                const scaleY = (attach.scaleYMode ?? 0) === 0 ? 1 : attachedLine.scaleY;
-                context.setTransform(
-                    this.baseMatrix
-                        .translate(
-                            attachedLine.transformedX * (attach.positionXFactor ?? 1),
-                            attachedLine.transformedY * (attach.positionYFactor ?? 1),
-                        )
-                        .scale(1, -1)
-                        .rotate(-attachedLine.rotate * (attach.rotationFactor ?? 1))
-                        .scale(scaleX, scaleY * this.heightRatio)
-                        .scale(1, -1)
-                );
+            /*
+             * 附着时**和判定线贴图用同一套坐标系**：
+             *
+             *   baseMatrix ∘ renderMatrix ∘ scale(1, -1)
+             *
+             * `renderMatrix` 是 precalculate 算好的（含父线链、居中、视口比例），
+             * 所以线上写多少 x/y/旋转，视频就跟着到哪儿 —— 之前这里用 baseMatrix
+             * 自己拼，漏掉了"居中"那一层平移，视频才会跑到画布左上角。
+             *
+             * 位置/旋转因子按 1 处理（谱面里 0 表示没填）。
+             */
+            if (attachedLine) {
+                context.setTransform(this.baseMatrix.transform(attachedLine.renderMatrix).scale(1, -1));
+                const scaleX = (attach?.scaleXMode ?? 0) === 0 ? 1
+                    : attachedLine.extendedLayer.scaleX.getValueAtBySecs(renderingBeats, renderingTime, timeCalculator);
+                const scaleY = (attach?.scaleYMode ?? 0) === 0 ? 1
+                    : attachedLine.extendedLayer.scaleY.getValueAtBySecs(renderingBeats, renderingTime, timeCalculator);
+                context.scale(scaleX, scaleY);
             }
+            // 贴图是按 anchor 定位的，附着视频跟着它走（没附着时就是屏幕居中）
+            const anchor = attachedLine ? attachedLine.anchor : [0.5, 0.5] as const;
             const origWidth = fr.displayWidth;
             const origHeight = fr.displayHeight;
             switch (videoScale) {
@@ -1122,18 +1144,18 @@ export class Player extends EventTarget {
                     const ratio = (origWidth / origHeight) > (STANDARD_WIDTH / height) ? (height / origHeight) : (STANDARD_WIDTH / origWidth);
                     const h = origHeight * ratio;
                     const w = origWidth * ratio;
-                    context.drawImage(fr, -w / 2, -h / 2, w, h);
+                    context.drawImage(fr, -w * anchor[0], -h * anchor[1], w, h);
                     break;
                 }
                 case VideoScale.fit:{
-                    context.drawImage(fr, -STANDARD_WIDTH / 2, -height / 2, STANDARD_WIDTH, height);
+                    context.drawImage(fr, -STANDARD_WIDTH * anchor[0], -height * anchor[1], STANDARD_WIDTH, height);
                     break;
                 }
                 case VideoScale.inside:{
                     const ratio = (origWidth / origHeight) < (STANDARD_WIDTH / height) ? (height / origHeight) : (STANDARD_WIDTH / origWidth);
                     const h = origHeight * ratio;
                     const w = origWidth * ratio;
-                    context.drawImage(fr, -w / 2, -h / 2, w, h);
+                    context.drawImage(fr, -w * anchor[0], -h * anchor[1], w, h);
                 }
             }
             if (attachedLine && tintFactor !== 0) {
@@ -1164,9 +1186,7 @@ export class Player extends EventTarget {
         // 每帧重算一次判定线的 z：谱面可能刚被编辑过
         this.assignLineZ();
         const lineQueue = [...chart.judgeLines].sort((a, b) => (a.zOrder ?? 0) - (b.zOrder ?? 0));
-        for (let line of this.chart.orphanLines) {
-            this.precalculate(identity.translate(STANDARD_WIDTH / 2, hh).scale(1, -this.heightRatio), line, renderingBeats, renderingTime);
-        }
+        // precalculate 已经在画视频之前跑过（视频要读附着线的 renderMatrix）
         for (let line of lineQueue) {
             if (line.optimized) {
                 continue;
@@ -1315,7 +1335,15 @@ export class Player extends EventTarget {
         
         const timeCalculator = this.chart.timeCalculator
         const alpha = judgeLine.getStackedValueBySeconds("alpha", beats, seconds, timeCalculator);
-        if (judgeLine.nnLists.size === 0 && judgeLine.hnLists.size === 0 && alpha <= 0 && judgeLine.children.size === 0 && !judgeLine.hasAttachUI) {
+        /*
+         * 空线优化：没有音符、透明、没有子线、没挂 UI 的线不参与渲染。
+         *
+         * 但**被视频附着的线**必须留着 —— 视频要挂在它的坐标系上，
+         * `renderMatrix`/`transformedX` 都只能靠 precalculate 算出来。
+         */
+        if (judgeLine.nnLists.size === 0 && judgeLine.hnLists.size === 0 && alpha <= 0
+            && judgeLine.children.size === 0 && !judgeLine.hasAttachUI
+            && judgeLine !== this.attachedVideoLine) {
             judgeLine.optimized = true;
             return;
         } else {
@@ -1530,8 +1558,14 @@ export class Player extends EventTarget {
 
         const hasText = !!judgeLine.extendedLayer.text;
         const hasUIAttached = judgeLine.hasAttachUI;
+        /**
+         * 被视频附着的线把视频当自己的贴图用：它自己不再画文字、贴图、line.png
+         *
+         * 对应 PZP 的 `appearanceOnAttach`（缺省 0 = 隐藏）。
+         */
+        const hiddenForVideo = judgeLine === this.attachedVideoLine;
 
-        if (hasText && alpha > 0) {
+        if (hasText && alpha > 0 && !hiddenForVideo) {
             const textContent = judgeLine.extendedLayer.text.getValueAtBySecs(beats, seconds, timeCalculator) as string;
             context.save();
             context.fillStyle = rgba(...judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [255, 255, 255], alpha);
@@ -1546,7 +1580,7 @@ export class Player extends EventTarget {
             context.fillText(textContent, width * (-anchor[0] + 0.5), height * (anchor[1] - 0.5));
             context.restore();
         }
-        if (!hasText && !hasUIAttached && alpha > 0) {
+        if (!hasText && !hasUIAttached && alpha > 0 && !hiddenForVideo) {
             if (textureName === "line.png") {
                 const lineColor: RGB = judgeLine.color = this.lineRenderColor(
                     judgeLine,
