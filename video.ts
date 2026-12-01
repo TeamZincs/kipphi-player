@@ -61,6 +61,16 @@ export interface VideoSourceOptions {
     /** 每个方向最多保留多少帧 @default 12 */
     bufferSize?: number;
     /**
+     * 保留源的 alpha 通道（RGBA 视频），缺省按源自动判断
+     *
+     * 只有 VP8 / VP9 能携带 alpha，H.264 一律丢掉 —— 所以开了之后重编码只用 VP8，
+     * 编码配置带 `alpha: "keep"`。代价很直接：VP8 没有硬件编码，转码明显更慢，
+     * 而且中间画布、编码器都得按带 alpha 的帧来处理。
+     *
+     * 不写的话按源 codec 判断（只有 `vp8` / `vp09.*` 才可能有 alpha）。
+     */
+    alpha?: boolean;
+    /**
      * 是否额外转一条**反向流**，默认 `true`
      *
      * 反向流只为「流畅倒放 / 把进度条往回拖」服务：它让反方向也变成顺序解码。
@@ -474,6 +484,8 @@ export class VideoRenderingSource {
     readonly sequential: boolean;
     /** 直通模式收下来的源流 chunk */
     private readonly sourceChunks: EncodedVideoChunk[] = [];
+    /** 保留 alpha 的开关；`null` = 按源 codec 自动判断（见 {@link VideoSourceOptions.alpha}） */
+    private readonly alphaOption: boolean | null;
 
     private constructor(source: File | string, options: VideoSourceOptions = {}) {
         this.source = source;
@@ -486,6 +498,7 @@ export class VideoRenderingSource {
         this.readySeconds = options.readySeconds ?? 10;
         this.buildReverse = options.reverse ?? true;
         this.sequential = options.sequential ?? false;
+        this.alphaOption = options.alpha ?? null;
         this.onProgress = options.onProgress;
         this.demuxer = new WebDemuxer({
             wasmFilePath: wasmPath === undefined ? undefined : absoluteWasmPath(wasmPath)
@@ -637,14 +650,23 @@ export class VideoRenderingSource {
         // H.264 Baseline（42E0）优先：桌面端普遍有硬件编码 + 硬件解码，编解都最快；
         // 而且 Baseline 没有 B 帧，天然没有重排延迟。不支持再退其它档位、最后退 VP8。
         // 注意 level 要够：720p 是 3600 宏块，Level 3.0（1E）只有 1620，会被直接拒
-        const codecs = [...new Set([
-            this.codec,
-            "avc1.42E028", // Baseline L4.0
-            "avc1.42E01F", // Baseline L3.1
-            "avc1.4D4028", // Main L4.0
-            "avc1.640028", // High L4.0
-            "vp8"
-        ])].filter(Boolean) as string[];
+        /*
+         * RGBA 视频：只有 VP8 / VP9 能携带 alpha 通道，H.264 一律丢掉。
+         * 要不要保留 = 显式开关，否则按源 codec 判断（只有 vp8 / vp09 才可能有）。
+         * 一旦要保留，编码器就只能是 VP8 —— 它没有硬件编码，转码会明显变慢。
+         */
+        const keepAlpha = this.alphaOption ?? /^vp0?[89]/.test(sourceConfig.codec);
+
+        const codecs = keepAlpha
+            ? ["vp8"]
+            : [...new Set([
+                this.codec,
+                "avc1.42E028", // Baseline L4.0
+                "avc1.42E01F", // Baseline L3.1
+                "avc1.4D4028", // Main L4.0
+                "avc1.640028", // High L4.0
+                "vp8"
+            ])].filter(Boolean) as string[];
 
         let encoderConfig: VideoEncoderConfig | null = null;
         for (const codec of codecs) {
@@ -658,6 +680,9 @@ export class VideoRenderingSource {
             };
             if (codec.startsWith("avc")) {
                 (candidate as VideoEncoderConfig & { avc?: { format: string } }).avc = { format: "avc" };
+            }
+            if (keepAlpha) {
+                (candidate as VideoEncoderConfig & { alpha?: "keep" }).alpha = "keep";
             }
             const support = await VideoEncoder.isConfigSupported(candidate);
             if (support.supported) {
@@ -681,7 +706,8 @@ export class VideoRenderingSource {
         const canvas = typeof OffscreenCanvas !== "undefined"
             ? new OffscreenCanvas(width, height)
             : Object.assign(document.createElement("canvas"), { width, height });
-        const context = canvas.getContext("2d") as CanvasRenderingContext2D;
+        // alpha 必须开着：RGBA 视频的透明区域要靠它透出下一层
+        const context = canvas.getContext("2d", { alpha: true }) as CanvasRenderingContext2D;
 
         let gopBuffer: VideoFrame[] = [];
         let index = 0;
@@ -736,6 +762,11 @@ export class VideoRenderingSource {
                 if (last !== undefined && pts < last) this.framesMonotonic = false;
                 this.frameTimes.push(pts);
 
+                /*
+                 * 逐帧先清空：带 alpha 的帧不会覆盖整张画布，不清的话透明区域
+                 * 会留着上一帧的内容（普通视频看不出来，RGBA 视频会糊成重影）。
+                 */
+                context.clearRect(0, 0, width, height);
                 context.drawImage(source, 0, 0, width, height);
                 source.close(); // 立刻还给源解码器
                 const scaled = new VideoFrame(canvas as CanvasImageSource, {
