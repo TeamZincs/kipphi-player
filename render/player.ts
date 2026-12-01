@@ -295,17 +295,15 @@ class ResourceSyncWatcher {
 
 
 
-        // 视频通道换片：插入一段新值，或改某一段的值
-        const isVideoName = (sequence: unknown) => sequence !== undefined && sequence === this.player.chart?.video.name;
-        this.hook(Op.EventNodePairInsertOperation, (operation, direction) => {
-            if (direction === "do" && isVideoName(operation.sequence)) {
-                // 插入操作的 `value` 不会同步，值在节点上
-                void this.player.loadVideo(operation.node.value as unknown as string);
+        // 视频是列表（BgVideo）：新增一条或改路径时把媒体装载起来
+        this.hook(Op.BgVideoAddOperation, (operation, direction) => {
+            if (direction === "do") {
+                void this.player.loadVideo(operation.init.path);
             }
         });
-        this.hook(Op.EventNodeValueChangeOperation, (operation, direction) => {
-            if (direction === "do" && isVideoName(operation.node?.parentSeq)) {
-                void this.player.loadVideo(operation.value as string);
+        this.hook(Op.BgVideoPathChangeOperation, (operation, direction) => {
+            if (direction === "do") {
+                void this.player.loadVideo(operation.path);
             }
         });
     }
@@ -773,24 +771,27 @@ export class Player extends EventTarget {
      *
      * @returns 视频源，以及它在**视频自己**时间轴上的位置（秒）
      */
-    private videoAt(
+    private videosAt(
         renderingBeats: number,
         renderingTime: number
-    ): { source: VideoFrameSource; time: number } | null {
+    ): { source: VideoFrameSource; time: number }[] {
         const chart = this.chart;
 
-        if (!chart?.video) return null;
+        if (!chart) return null;
 
-        const node = chart.video.name.getNodeAt(renderingBeats);
-        const name = node.value?.trim();
-
-        if (!name) return null;
-
-        const source = this.videoMapping.get(name);
-
-        if (!source) return null;
-
-        return { source, time: renderingTime - chart.timeCalculator.toSeconds(TC.toBeats(node.time)) };
+        const found: { source: VideoFrameSource; time: number }[] = [];
+        for (const video of chart.videos) {
+            if (renderingBeats < video.startBeats) continue;
+            const name = video.path.trim();
+            if (!name) continue;
+            const source = this.videoMapping.get(name);
+            if (!source) continue;
+            const local = renderingTime - chart.timeCalculator.toSeconds(video.startBeats);
+            // 结束时刻由媒体自身时长决定
+            if (source.duration > 0 && local >= source.duration) continue;
+            found.push({ source, time: local });
+        }
+        return found;
     }
 
     /**
@@ -810,11 +811,10 @@ export class Player extends EventTarget {
 
         if (!chart) return;
 
-        const found = this.videoAt(chart.timeCalculator.secondsToBeats(time), time);
+        const found = this.videosAt(chart.timeCalculator.secondsToBeats(time), time);
 
-        if (!found) return;
-
-        await found.source.prepare(found.time);
+        // 可能有多个视频同时在播，全都等一遍
+        await Promise.all(found.map(item => item.source.prepare(item.time)));
     }
 
 
@@ -1045,11 +1045,13 @@ export class Player extends EventTarget {
          * 正常流程里 precalculate 排在视频之后（lineQueue 那一轮）。
          * 顺带：这条线不能被"空线优化"跳过，否则 renderMatrix 是上一帧的陈旧值。
          */
-        const activeVideoNode = chart.video ? chart.video.name.getNodeAt(renderingBeats) : null;
-        const attachIndex = activeVideoNode?.attach?.line;
-        this.attachedVideoLine = attachIndex === undefined || attachIndex === null
-            ? null
-            : (chart.judgeLines.find(line => line.id === attachIndex) ?? chart.judgeLines[attachIndex] ?? null);
+        this.attachedVideoLines = new Set();
+        for (const bgVideo of chart.videos) {
+            const line = this.findAttachLine(bgVideo.attach);
+            if (line) {
+                this.attachedVideoLines.add(line);
+            }
+        }
         for (const line of this.chart.orphanLines) {
             this.precalculate(
                 identity.translate(STANDARD_WIDTH / 2, hh).scale(1, -this.heightRatio),
@@ -1057,45 +1059,47 @@ export class Player extends EventTarget {
             );
         }
 
-        // 注意这里是同步的：视频帧要在这之前用 prepareVideo() 等好
-        (() => {
-            if (!chart.video) {
-                return;
+        /*
+         * 视频是**列表**（Phira / PZP 的真实结构）：每个从自己的起点开始，
+         * 播到媒体自身时长结束，时间窗可以重叠 —— 也就是允许多个视频同时播放。
+         * 注意渲染是同步的：帧要在这之前用 prepareVideo() 等好。
+         */
+        for (const bgVideo of chart.videos) {
+            if (renderingBeats < bgVideo.startBeats) {
+                continue;
             }
-            const tinter = this.tinter;
-            const timeCalculator = this.chart.timeCalculator;
-            const videoNode = chart.video.name.getNodeAt(renderingBeats);
-            const video = videoNode.value;
-            const videoScale = videoNode.scale;
-            // alpha/dim 是**视频段局部时间**的序列，走节点上的求值接口
-            const dim = videoNode.evalDim(renderingBeats);
-            const alpha = videoNode.evalAlpha(renderingBeats);
-            const name = video.trim();
+            const name = bgVideo.path.trim();
             if (name === "" || !this.videoMapping.has(name)) {
-                return;
+                continue;
             }
-            const videoEle = this.videoMapping.get(name);
-            const videoTime = renderingTime - timeCalculator.toSeconds(TC.toBeats(videoNode.time));
+            const videoEle = this.videoMapping.get(name)!;
+            const timeCalculator = this.chart.timeCalculator;
+            const videoTime = renderingTime - timeCalculator.toSeconds(bgVideo.startBeats);
+            // 结束时刻由媒体自身时长决定（Phira/PZP 都是 start + duration）
+            if (videoEle.duration > 0 && videoTime >= videoEle.duration) {
+                continue;
+            }
             const fr = videoEle.getFrame(videoTime);
             if (!fr) {
-                return;
+                continue;
             }
+            const videoScale = bgVideo.scale;
+            // alpha/dim 是**视频局部时间**的序列
+            const dim = bgVideo.evalDim(renderingBeats);
+            const alpha = bgVideo.evalAlpha(renderingBeats);
             /*
              * PZP 的视频增强：
              * - `zIndex` 决定这一段的层级，缺省是背景视频那一层（压在底图之上、判定线之下）
-             * - `attach` 把视频钉到某条判定线上：位置/旋转/透明度/色调按因子跟随，
-             *   scaleX/scaleY 按各自的 mode 跟随（0 不跟 / 1 缩放 / 2 裁剪）
-             *
-             * 裁剪（mode 2）在 GPU 图层上没有 clip 支持，这里按「缩放」处理 —— 见下方注释。
+             * - `attach` 把视频钉到某条判定线上：位置/旋转/色调按因子跟随
              */
-            const attach = videoNode.attach;
-            // 画视频之前就算好了（那条线已经 precalculate 过）
-            const attachedLine = this.attachedVideoLine;
+            const attach = bgVideo.attach;
+            const attachedLine = this.findAttachLine(attach);
+            const tinter = this.tinter;
 
             // 注意 save/restore 必须配对：GPU 模式下 tint 也在状态机里，
-            // 提前 return 会把 dim/alpha 泄漏到后面的判定线和音符上
+            // 提前 continue 会把 dim/alpha 泄漏到后面的判定线和音符上
             context.save()
-            this.setDrawZ(context, videoNode.zIndex ?? GPU_Z_VIDEO);
+            this.setDrawZ(context, bgVideo.zIndex ?? GPU_Z_VIDEO);
             /*
              * `alphaFactor` 是"与线的透明度相乘"的系数。谱面里 0 表示**没填**
              * （PZP 的编辑器会把没设置的数值因子写成 0），照字面乘会把整段视频
@@ -1208,7 +1212,7 @@ export class Player extends EventTarget {
                 tinter.clearTint(context);
             }
             context.restore()
-        })();
+        }
 
         // 画出渲染范围圆
         context.strokeStyle = "#66ccff";
@@ -1389,7 +1393,7 @@ export class Player extends EventTarget {
          */
         if (judgeLine.nnLists.size === 0 && judgeLine.hnLists.size === 0 && alpha <= 0
             && judgeLine.children.size === 0 && !judgeLine.hasAttachUI
-            && judgeLine !== this.attachedVideoLine) {
+            && !this.attachedVideoLines.has(judgeLine)) {
             judgeLine.optimized = true;
             return;
         } else {
@@ -1613,7 +1617,7 @@ export class Player extends EventTarget {
          *
          * 文字始终照画 —— PZP 只隐藏线本身的精灵（贴图 / line.png）。
          */
-        const attachedAppearance = judgeLine === this.attachedVideoLine ? judgeLine.appearanceOnAttach : -1;
+        const attachedAppearance = this.attachedVideoLines.has(judgeLine) ? judgeLine.appearanceOnAttach : -1;
         /** 没附着视频时为 -1，行为与以前完全一致 */
         const hiddenForVideo = attachedAppearance === 0;
         const whiteForVideo = attachedAppearance === 1;
