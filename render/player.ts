@@ -1605,11 +1605,18 @@ export class Player extends EventTarget {
         const hasText = !!judgeLine.extendedLayer.text;
         const hasUIAttached = judgeLine.hasAttachUI;
         /**
-         * 被视频附着的线把视频当自己的贴图用：它自己不再画文字、贴图、line.png
+         * 被视频附着的线怎么画自己，由 PZP 的 `appearanceOnAttach` 决定
          *
-         * 对应 PZP 的 `appearanceOnAttach`（缺省 0 = 隐藏）。
+         * - `0` 隐藏（缺省）
+         * - `1` 白色
+         * - `2` 默认颜色（FC/AP 指示器色，我们画成 line.png 的金黄色）
+         *
+         * 文字始终照画 —— PZP 只隐藏线本身的精灵（贴图 / line.png）。
          */
-        const hiddenForVideo = judgeLine === this.attachedVideoLine;
+        const attachedAppearance = judgeLine === this.attachedVideoLine ? judgeLine.appearanceOnAttach : -1;
+        /** 没附着视频时为 -1，行为与以前完全一致 */
+        const hiddenForVideo = attachedAppearance === 0;
+        const whiteForVideo = attachedAppearance === 1;
 
         // 文字不受影响：PZP 只隐藏线本身的精灵（贴图 / line.png）
         if (hasText && alpha > 0) {
@@ -1629,10 +1636,12 @@ export class Player extends EventTarget {
         }
         if (!hasText && !hasUIAttached && alpha > 0 && !hiddenForVideo) {
             if (textureName === "line.png") {
-                const lineColor: RGB = judgeLine.color = this.lineRenderColor(
-                    judgeLine,
-                    judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [200, 200, 120],
-                );
+                const lineColor: RGB = judgeLine.color = whiteForVideo
+                    ? [255, 255, 255]
+                    : this.lineRenderColor(
+                        judgeLine,
+                        judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [200, 200, 120],
+                    );
                 context.fillStyle = rgba(...lineColor, alpha / 255)
                 const scaledWidth = BASE_LINE_LENGTH * scaleX;
                 const scaledHeight = LINE_WIDTH * scaleY;
@@ -1642,10 +1651,12 @@ export class Player extends EventTarget {
                 context.save();
                 context.scale(scaleX, scaleY);
                 this.renderedTextures++;
-                const lineColor: RGB = this.lineRenderColor(
-                    judgeLine,
-                    judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [255, 255, 255],
-                );
+                const lineColor: RGB = whiteForVideo
+                    ? [255, 255, 255]
+                    : this.lineRenderColor(
+                        judgeLine,
+                        judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [255, 255, 255],
+                    );
                 context.globalAlpha = alpha / 255;
                 const bitmap = this.textureMapping.get(textureName);
                 let texture: ImageBitmap | OffscreenCanvas = bitmap;
