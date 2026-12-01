@@ -172,11 +172,12 @@ const INSTANCE_BYTES = INSTANCE_FLOATS * 4;
 const OFFSET_UV = 8;
 const OFFSET_COLOR = 12;
 /**
- * 混合模式。
+ * 混合模式（**只给 CPU 用**，不是顶点属性）
  *
- * 紧跟在颜色之后；末尾几个 float 只是补齐 stride（16 字节对齐），没有内容。
- * z 不进顶点属性 —— 它只用于 CPU 排序，半透明元素不能用深度测试，
- * 着色器里的深度恒为 0。
+ * 渲染时按「连续相同 blend」切批，`drawInstances` 的第二个参数就是它。
+ * 着色器不读它，所以不能声明成 attribute（会被优化掉、location 变成 -1）。
+ * 末尾几个 float 只是补齐 stride（16 字节对齐），没有内容。
+ * z 同理不进顶点属性 —— 只用于 CPU 排序，半透明元素不能用深度测试。
  */
 const OFFSET_BLEND = 16;
 
@@ -540,7 +541,7 @@ attribute vec4 a_c01;         // TL, TR
 attribute vec4 a_c23;         // BL, BR
 attribute vec4 a_uv;          // u0, v0, u1, v1
 attribute vec4 a_color;
-attribute float a_blend;
+// 混合模式不进着色器：它是 CPU 侧合批的依据（连续相同 blend 才合成一次 draw call）
 
 uniform vec2 u_viewport;
 
@@ -790,10 +791,18 @@ class WebGL1Backend implements RenderBackend {
         };
         gl.uniform1i(this.uniforms.tex, 0);
 
-        for (const name of ["a_corner", "a_c01", "a_c23", "a_uv", "a_color", "a_blend"]) {
+        for (const name of ["a_corner", "a_c01", "a_c23", "a_uv", "a_color"]) {
+            /*
+             * 没有被着色器读到的 attribute 会被编译器优化掉，`getAttribLocation`
+             * 返回 -1，后面 enableVertexAttribArray(-1) 会刷 INVALID_VALUE。
+             * 记录成 -1 并在绑定时跳过（见 drawInstances）。
+             */
             this.attribs.push(gl.getAttribLocation(this.program, name));
         }
-        for (const loc of this.attribs) gl.enableVertexAttribArray(loc);
+        // -1 = 被编译器优化掉的 attribute，启用它会刷 INVALID_VALUE
+        for (const loc of this.attribs) {
+            if (loc >= 0) gl.enableVertexAttribArray(loc);
+        }
 
         // 基础网格：triangle-strip 的四个角
         this.quadBuffer = gl.createBuffer()!;
@@ -963,25 +972,25 @@ class WebGL1Backend implements RenderBackend {
 
         gl.bindTexture(gl.TEXTURE_2D, (texture as WebGLTexture | null) ?? this.white);
 
-        const [corner, c01, c23, uv, color, blendAttr] = this.attribs;
+        const [corner, c01, c23, uv, color] = this.attribs;
+
+        /** 位置为 -1 说明这个 attribute 被编译器优化掉了，跳过（否则刷 INVALID_VALUE） */
+        const bind = (location: number | undefined, size: number, stride: number, offset: number, divisor: number) => {
+            if (location === undefined || location < 0) return;
+            gl.vertexAttribPointer(location, size, gl.FLOAT, false, stride, offset);
+            ext.vertexAttribDivisorANGLE(location, divisor);
+        };
 
         gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuffer);
-        gl.vertexAttribPointer(corner!, 2, gl.FLOAT, false, 8, 0);
-        ext.vertexAttribDivisorANGLE(corner!, 0);
+        bind(corner, 2, 8, 0, 0);
 
         gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
         const offset = first * INSTANCE_BYTES;
         const stride = INSTANCE_BYTES;
-        gl.vertexAttribPointer(c01!, 4, gl.FLOAT, false, stride, offset + 0);
-        gl.vertexAttribPointer(c23!, 4, gl.FLOAT, false, stride, offset + 16);
-        gl.vertexAttribPointer(uv!, 4, gl.FLOAT, false, stride, offset + (OFFSET_UV * 4));
-        gl.vertexAttribPointer(color!, 4, gl.FLOAT, false, stride, offset + (OFFSET_COLOR * 4));
-        gl.vertexAttribPointer(blendAttr!, 1, gl.FLOAT, false, stride, offset + (OFFSET_BLEND * 4));
-        ext.vertexAttribDivisorANGLE(c01!, 1);
-        ext.vertexAttribDivisorANGLE(c23!, 1);
-        ext.vertexAttribDivisorANGLE(uv!, 1);
-        ext.vertexAttribDivisorANGLE(color!, 1);
-        ext.vertexAttribDivisorANGLE(blendAttr!, 1);
+        bind(c01, 4, stride, offset + 0, 1);
+        bind(c23, 4, stride, offset + 16, 1);
+        bind(uv, 4, stride, offset + (OFFSET_UV * 4), 1);
+        bind(color, 4, stride, offset + (OFFSET_COLOR * 4), 1);
 
         ext.drawArraysInstancedANGLE(gl.TRIANGLE_STRIP, 0, 4, count);
     }
@@ -1146,7 +1155,6 @@ fn vs(
     @location(2) c23: vec4f,
     @location(3) uv: vec4f,
     @location(4) color: vec4f,
-    @location(5) blend: f32,
 ) -> VSOut {
     var result: VSOut;
     let p = mix(mix(c01.xy, c01.zw, corner.x), mix(c23.xy, c23.zw, corner.x), corner.y);
@@ -1313,7 +1321,6 @@ class WebGPUBackend implements RenderBackend {
                             { shaderLocation: 2, offset: 16, format: "float32x4" },
                             { shaderLocation: 3, offset: 32, format: "float32x4" },
                             { shaderLocation: 4, offset: 48, format: "float32x4" },
-                            { shaderLocation: 5, offset: 64, format: "float32" },
                         ],
                     },
                 ],
