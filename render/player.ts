@@ -1112,7 +1112,17 @@ export class Player extends EventTarget {
             // 色调：PZP 是"按 tintFactor 从白色往线的颜色插值"，0 = 不上色
             const tintFactor = attach?.tintFactor ?? 1;
             if (attachedLine && tintFactor !== 0) {
-                const color = attachedLine.color;
+                /*
+                 * 这里必须自己算颜色：`judgeLine.color` 只有 `renderLine` 画过线
+                 * 之后才有值，而视频排在判定线之前画（线还可能被 appearanceOnAttach
+                 * 隐藏、或走的是自定义贴图分支），直接读会拿到 undefined。
+                 */
+                const color = this.lineRenderColor(
+                    attachedLine,
+                    attachedLine.extendedLayer.color
+                        ?.getValueAtBySecs(renderingBeats, renderingTime, timeCalculator)
+                        ?? [200, 200, 120],
+                );
                 tinter.setTint(context, [
                     color[0] * tintFactor + 255 * (1 - tintFactor),
                     color[1] * tintFactor + 255 * (1 - tintFactor),
