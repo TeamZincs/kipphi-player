@@ -58,6 +58,8 @@ export interface VideoSourceOptions {
      * 不支持时依次退回其它 H.264 档位、最后退 VP8。
      */
     codec?: string;
+    /** 透明视频（<video> 解码）允许的播放位置漂移，秒 @default 0.2 */
+    videoDrift?: number;
     /** 每个方向最多保留多少帧 @default 12 */
     bufferSize?: number;
     /**
@@ -1265,4 +1267,261 @@ export class VideoRenderingSource {
     }
 }
 
+/**
+ * 播放器需要的视频源接口
+ *
+ * 有两种实现：
+ * - {@linkcode VideoRenderingSource}：WebCodecs 解码 + 重编码（快、可倒放，但**丢 alpha**）
+ * - {@linkcode VideoElementSource}：`<video>` 元素直接解码（**保留 alpha**，倒放靠 seek）
+ */
+export interface VideoFrameSourceLike {
+    /** 媒体总时长（秒） */
+    readonly duration: number;
+    /** 取指定时间的那一帧；没有画面时返回 null */
+    getFrame(time: number): VideoFrame | null;
+    /** 等某一帧解出来（异步、精确） */
+    prepare(time: number): Promise<void>;
+    /** 释放资源 */
+    destroy?(): void;
+}
+
+/** {@linkcode VideoElementSource} 的选项 */
+export interface VideoElementOptions {
+    /** 允许的播放位置漂移（秒），超过才把 `currentTime` 拉回来 @default 0.2 */
+    drift?: number;
+}
+
+/**
+ * 用 `<video>` 元素解码的视频源 —— **只有带透明通道的视频才该用它**
+ *
+ * 为什么不用 WebCodecs：Chromium 的 `VideoDecoder` 解 VP9-alpha（WebM 的
+ * BlockAdditions）时只给出 `NV12`，alpha 平面直接丢掉；而 `<video>` 元素的解码
+ * 路径是保留 alpha 的（PZP 就是这么做的，它用的 Phaser `GameObjects.Video`
+ * 本质也是 `<video>`）。代价是：
+ *
+ * - 不能倒放：Chromium 的 `playbackRate` 不支持负数（实测设 -1 抛
+ *   `NotSupportedError`，合法下限是 0.0625），只能逐帧 seek；
+ * - 没有帧级索引，快速拖动时的定位精度取决于关键帧间隔。
+ *
+ * 连续播放时让它自己 `play()`，只在漂移超过 `drift` 时才纠正 `currentTime`，
+ * 所以正常速度下是平滑的。
+ *
+ * @since 3.0.0
+ */
+export class VideoElementSource implements VideoFrameSourceLike {
+    duration = 0;
+    private readonly video: HTMLVideoElement;
+    private canvas: HTMLCanvasElement | null = null;
+    private context: CanvasRenderingContext2D | null = null;
+    /** 上一次返回的帧，下次取帧前必须关掉，否则会触发 GC 告警/卡顿 */
+    private frame: VideoFrame | null = null;
+    private objectUrl: string | null = null;
+    private destroyed = false;
+    private readonly drift: number;
+
+    constructor(source: File | string, options: VideoElementOptions = {}) {
+        this.drift = options.drift ?? 0.2;
+        const video = document.createElement("video");
+        video.muted = true;          // 自动播放的前提
+        video.playsInline = true;
+        video.preload = "auto";
+        if (typeof source === "string") {
+            video.src = source;
+        } else {
+            this.objectUrl = URL.createObjectURL(source);
+            video.src = this.objectUrl;
+        }
+        this.video = video;
+    }
+
+    static async from(source: File | string, options: VideoElementOptions = {}) {
+        const instance = new this(source, options);
+        await instance.init();
+        return instance;
+    }
+
+    async init() {
+        const video = this.video;
+        if (video.readyState >= 2) {
+            this.duration = video.duration;
+            return;
+        }
+        await new Promise<void>((resolve, reject) => {
+            const onLoaded = () => {
+                cleanup();
+                resolve();
+            };
+            const onError = () => {
+                cleanup();
+                reject(new Error(video.error?.message ?? "video load failed"));
+            };
+            const cleanup = () => {
+                video.removeEventListener("loadeddata", onLoaded);
+                video.removeEventListener("error", onError);
+            };
+            video.addEventListener("loadeddata", onLoaded);
+            video.addEventListener("error", onError);
+        });
+        this.duration = video.duration;
+        // 让元素自己往下播（后面按漂移纠正位置）
+        void video.play().catch(() => { });
+    }
+
+    getFrame(time: number): VideoFrame | null {
+        if (this.destroyed) return null;
+        const video = this.video;
+        if (!video.videoWidth || !video.videoHeight) return null;
+        const target = Math.min(Math.max(time, 0), Math.max(0, this.duration - 1e-3));
+        // 只在漂移过大时纠正，逐帧设置 currentTime 会把播放打断
+        if (Math.abs(video.currentTime - target) > this.drift) {
+            video.currentTime = target;
+        }
+        const w = video.videoWidth;
+        const h = video.videoHeight;
+        if (!this.canvas || this.canvas.width !== w || this.canvas.height !== h) {
+            const canvas = document.createElement("canvas");
+            canvas.width = w;
+            canvas.height = h;
+            this.canvas = canvas;
+            this.context = canvas.getContext("2d", { alpha: true }) as CanvasRenderingContext2D;
+        }
+        const ctx = this.context!;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.filter = "none";
+        ctx.globalCompositeOperation = "source-over";
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(video, 0, 0, w, h);
+        this.frame?.close();
+        this.frame = new VideoFrame(this.canvas!, {
+            timestamp: Math.round(target * 1e6)
+        });
+        return this.frame;
+    }
+
+    /** 精确定位（暂停 / 拖进度条时用） */
+    async prepare(time: number): Promise<void> {
+        if (this.destroyed) return;
+        const video = this.video;
+        const target = Math.min(Math.max(time, 0), Math.max(0, this.duration - 1e-3));
+        if (Math.abs(video.currentTime - target) < 1e-3) return;
+        await new Promise<void>(resolve => {
+            const done = () => {
+                video.removeEventListener("seeked", done);
+                resolve();
+            };
+            video.addEventListener("seeked", done);
+            video.currentTime = target;
+            // 有的实现 seek 到同一帧不触发 seeked，兜个底
+            setTimeout(done, 500);
+        });
+    }
+
+    destroy() {
+        this.destroyed = true;
+        try { this.video.pause(); } catch { /* 忽略 */ }
+        this.video.removeAttribute("src");
+        try { this.video.load(); } catch { /* 忽略 */ }
+        try { this.frame?.close(); } catch { /* 忽略 */ }
+        this.frame = null;
+        if (this.objectUrl) {
+            URL.revokeObjectURL(this.objectUrl);
+            this.objectUrl = null;
+        }
+    }
+}
+
+/**
+ * 探测视频到底有没有透明像素
+ *
+ * WebCodecs 那条路看不出 alpha（解出来是 NV12），所以只能真解码再读像素：
+ * 用 `<video>` 定位到几个时间点，画到小画布上读 `ImageData`，只要有一个像素的
+ * alpha < 250 就算"带透明"。
+ *
+ * @returns 探测失败一律返回 `false`（走 WebCodecs 快路径）
+ */
+export async function probeTransparency(source: File | string): Promise<boolean> {
+    if (typeof document === "undefined") return false;
+    const video = document.createElement("video");
+    video.muted = true;
+    video.preload = "auto";
+    let objectUrl: string | null = null;
+    if (typeof source === "string") {
+        video.src = source;
+    } else {
+        objectUrl = URL.createObjectURL(source);
+        video.src = objectUrl;
+    }
+    const cleanup = () => {
+        try { video.pause(); } catch { /* 忽略 */ }
+        video.removeAttribute("src");
+        try { video.load(); } catch { /* 忽略 */ }
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+    try {
+        await new Promise<void>((resolve, reject) => {
+            if (video.readyState >= 2) return resolve();
+            video.addEventListener("loadeddata", () => resolve(), { once: true });
+            video.addEventListener("error", () => reject(new Error("load")), { once: true });
+        });
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        if (!vw || !vh) return false;
+        const w = Math.min(320, vw);
+        const h = Math.max(1, Math.round(w * vh / vw));
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d", { alpha: true, willReadFrequently: true });
+        if (!ctx) return false;
+        for (const fraction of [0.15, 0.5, 0.85]) {
+            const t = Math.min(Math.max(video.duration * fraction, 0), Math.max(0, video.duration - 1e-3));
+            await new Promise<void>(resolve => {
+                const done = () => {
+                    video.removeEventListener("seeked", done);
+                    resolve();
+                };
+                video.addEventListener("seeked", done);
+                video.currentTime = t;
+                setTimeout(done, 500);
+            });
+            ctx.clearRect(0, 0, w, h);
+            ctx.drawImage(video, 0, 0, w, h);
+            const data = ctx.getImageData(0, 0, w, h).data;
+            for (let i = 3; i < data.length; i += 4) {
+                if (data[i]! < 250) return true;
+            }
+        }
+        return false;
+    } catch {
+        return false;
+    } finally {
+        cleanup();
+    }
+}
+
+/**
+ * 按「有没有透明通道」自动挑实现
+ *
+ * - 有透明像素 → {@linkcode VideoElementSource}（保住 alpha，代价是不能倒放）
+ * - 没有 → {@linkcode VideoRenderingSource}（WebCodecs 快路径）
+ *
+ * 只对 `vp8` / `vp09` 这类**可能**带 alpha 的源才值得探测：探测本身要解一帧，
+ * 普通 mp4 直接走快路径。
+ */
+export async function createVideoSource(
+    source: File | string,
+    options: VideoSourceOptions = {}
+): Promise<VideoFrameSourceLike> {
+    const name = typeof source === "string" ? source : source.name;
+    // 粗略按扩展名筛一遍，文件名看不出格式时也探一次（宁可多花一次解码）
+    const maybeAlpha = /\.(webm|mkv)$/i.test(name) || !/\.(mp4|m4v|mov|avi)$/i.test(name);
+    if (maybeAlpha && await probeTransparency(source)) {
+        console.info(`[video] ${name} 带透明通道，使用 <video> 解码（可正常显示 alpha，倒放会退化为逐帧 seek）`);
+        return VideoElementSource.from(source, { drift: options.videoDrift });
+    }
+    return VideoRenderingSource.from(source, options);
+}
+
 export { VideoRenderingSource as VideoFrameSource };
+
+/// #enddeclaration
