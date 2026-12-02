@@ -486,7 +486,14 @@ export class VideoRenderingSource {
     /** 要不要建反向流（见 {@link VideoSourceOptions.reverse}） */
     private readonly buildReverse: boolean;
     /** 直通模式：不重编码，顺序解源流（见 {@link VideoSourceOptions.sequential}） */
-    readonly sequential: boolean;
+    /**
+     * 是否走直通（不重编码）
+     *
+     * 除了构造时 `options.sequential`，`init()` 里遇到 VP8/VP9 源也会把它翻成
+     * `true` —— 那些源可能是带 alpha 的 WebM，而 Chrome 的编码器编不出 alpha，
+     * 只能不重编码。
+     */
+    sequential: boolean;
     /** 直通模式收下来的源流 chunk */
     private readonly sourceChunks: EncodedVideoChunk[] = [];
     /** 保留 alpha 的开关；`null` = 按源 codec 自动判断（见 {@link VideoSourceOptions.alpha}） */
@@ -538,8 +545,21 @@ export class VideoRenderingSource {
 
         this.onReplayError = onReplayError;
 
-        // 直通模式：不重编码，直接按顺序解源流
-        if (this.sequential) {
+        /*
+         * 直通模式：不重编码，直接按顺序解源流
+         *
+         * 另外：VP8 / VP9 源可能是带 alpha 的 WebM，而 Chrome 的 WebCodecs 编码器
+         * **不支持** `alpha: "keep"`（实测 `isConfigSupported` 对 vp8 与
+         * vp09.00.10.08 都返回 false），所以重编码必然把透明区域拍成黑色。
+         * 这类源一律走直通，保住 alpha；显式 `alpha: false` 才允许重编码。
+         */
+        const alphaCapable = /^vp0?[89]/.test(sourceConfig.codec);
+        if (this.sequential || (alphaCapable && this.alphaOption !== false)) {
+            if (!this.sequential) {
+                console.info("[video] VP8/VP9 源走直通模式（保住可能的 alpha 通道，不重编码）");
+                // collect 之后的取帧/seek 逻辑都以这个标记分流
+                this.sequential = true;
+            }
             await this.collect(sourceConfig);
 
             return;
@@ -674,6 +694,12 @@ export class VideoRenderingSource {
                     const format = frame.format ?? "";
                     hasAlpha = format.startsWith("RGBA") || format.startsWith("BGRA")
                         || format === "ABGR" || format === "ARGB";
+                    /*
+                     * 只打一次，方便排查"为什么这段视频不透明"。
+                     * 注意 `I420` 并不等于源没有 alpha（见 transcode 里的说明）。
+                     */
+                    console.info(`[video] 探针：解码出的帧格式 ${format || "(未知)"}，`
+                        + `探针结论 ${hasAlpha ? "带 alpha" : "看不到 alpha"}`);
                 }
                 frame.close();
             },
@@ -723,10 +749,17 @@ export class VideoRenderingSource {
          */
         const probed = await this.probeAlpha(sourceConfig);
         /*
-         * 探测不出来（一帧都没解出来）时按"可能有 alpha"处理：宁可多花一次 VP8 编码，
-         * 也不要默默把透明通道丢掉；编码器不支持会自动退回普通编码。
+         * **不能只信探针**：WebM 的 alpha 存在 BlockAdditions 侧数据里，容器里的
+         * `alpha_mode` 在 WebCodecs 的 config 里根本看不到，`VideoDecoder` 解出来的
+         * `frame.format` 常常还是 `I420` —— 于是"探针说没有"并不代表真的没有
+         *（kum 的 siren.webm 就是这样：ffprobe 报 alpha_mode=1、无头 Chrome 读回
+         *  alpha 平面有 50%~90% 透明，但探针看到的格式并没有 alpha）。
+         *
+         * 所以：VP8 / VP9 源一律先试带 alpha 的编码；编不出来再退回普通编码，
+         * 那条路会 warn，不会像最早那样把整段视频搞没。
          */
-        const wantAlpha = this.alphaOption ?? probed ?? true;
+        const alphaCapable = /^vp0?[89]/.test(sourceConfig.codec);
+        const wantAlpha = this.alphaOption ?? alphaCapable;
 
         const makeCandidate = (codec: string, alpha: boolean): VideoEncoderConfig => {
             const candidate: VideoEncoderConfig = {
@@ -761,7 +794,10 @@ export class VideoRenderingSource {
                 }
             }
             if (!encoderConfig) {
-                console.warn("[video] 这个浏览器不支持带 alpha 的 VP8/VP9 编码，退回普通编码（透明通道会丢）");
+                console.warn(
+                    "[video] 这个浏览器编不出带 alpha 的 VP8/VP9（isConfigSupported 全失败），"
+                    + "已退回普通编码 —— 源里的透明区域会变成黑色"
+                );
             }
         }
 
