@@ -115,56 +115,6 @@ interface FrameNode {
 }
 
 /**
- * 双流 alpha：把 alpha 通道当亮度编进第二条流的 SVG 滤镜 id
- *
- * WebCodecs 的编码器编不出带 alpha 的单条流（`alpha: "keep"` 在 Chrome 上对
- * vp8 / vp09 都是 supported: false），所以拆成「颜色 + 灰度遮罩」两条流：
- * 编码时 `alpha → 亮度`，回放时 `亮度 → alpha` 再 `destination-in` 合成。
- */
-const ALPHA_TO_LUMA_FILTER = "__kpp_alpha_to_luma";
-const LUMA_TO_ALPHA_FILTER = "__kpp_luma_to_alpha";
-
-/**
- * 往文档里挂一份隐藏的 SVG 滤镜（幂等）
- *
- * 必须挂在 `document` 上、并且用 DOM canvas 才能用 `ctx.filter = "url(#id)"` ——
- * `OffscreenCanvas` 没有文档，拿不到滤镜引用。
- *
- * @returns 环境里能不能用（没有 document / SVG filter 时返回 false）
- */
-function ensureAlphaFilters(): boolean {
-    if (typeof document === "undefined" || !document.body) {
-        return false;
-    }
-    if (document.getElementById(ALPHA_TO_LUMA_FILTER)) {
-        return true;
-    }
-    const ns = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(ns, "svg");
-    svg.setAttribute("width", "0");
-    svg.setAttribute("height", "0");
-    svg.style.position = "absolute";
-    svg.style.pointerEvents = "none";
-    svg.style.opacity = "0";
-    // R' = A（把 alpha 复制到三个通道），A' = 1
-    const toLuma = document.createElementNS(ns, "filter");
-    toLuma.setAttribute("id", ALPHA_TO_LUMA_FILTER);
-    toLuma.setAttribute("color-interpolation-filters", "sRGB");
-    toLuma.innerHTML = '<feColorMatrix type="matrix"'
-        + ' values="0 0 0 1 0  0 0 0 1 0  0 0 0 1 0  0 0 0 0 1"/>';
-    // R' = G' = B' = 1（白），A' = R（把亮度还原成 alpha）
-    const toAlpha = document.createElementNS(ns, "filter");
-    toAlpha.setAttribute("id", LUMA_TO_ALPHA_FILTER);
-    toAlpha.setAttribute("color-interpolation-filters", "sRGB");
-    toAlpha.innerHTML = '<feColorMatrix type="matrix"'
-        + ' values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  1 0 0 0 0"/>';
-    svg.appendChild(toLuma);
-    svg.appendChild(toAlpha);
-    document.body.appendChild(svg);
-    return true;
-}
-
-/**
  * 单向的流：一条重编码出来的 chunk 序列 + 一个常驻解码器 + 一个帧链表。
  *
  * 链表只在尾部追加、头部丢弃 —— 因为**两条流内部都只往前解**。
@@ -517,19 +467,6 @@ export class VideoRenderingSource {
     /** 正向流的 chunk（转码过程中会一直往里加，DirStream 直接持有这个引用） */
     private readonly forwardChunks: EncodedVideoChunk[] = [];
 
-    /** 双流 alpha：遮罩流的 chunk 与解码配置 */
-    private readonly maskChunks: EncodedVideoChunk[] = [];
-    private maskConfig: VideoDecoderConfig | null = null;
-    /** 遮罩流的解码器（与正向流同构，只是内容是一张灰度图） */
-    private maskStream: DirStream | null = null;
-    /** 合成用的画布（必须是 DOM canvas，`filter: url(#id)` 需要文档） */
-    private compositeCanvas: HTMLCanvasElement | null = null;
-    private compositeContext: CanvasRenderingContext2D | null = null;
-    /** 上一次合成出来的帧，下一次合成前要 close 掉 */
-    private compositeFrame: VideoFrame | null = null;
-    /** 合成自检只做一次 */
-    private compositeVerified = false;
-
     /**
      * 每帧在**源视频**里的时间戳（秒）
      *
@@ -697,101 +634,7 @@ export class VideoRenderingSource {
         }
         if (!this.current) this.current = this.forward;
 
-        this.ensureMaskStream();
-
         return this.forward;
-    }
-
-    /**
-     * 遮罩流按需创建
-     *
-     * 注意不能在 `ensureForward` 里写成"一次判断"：`maskConfig` 是转码过程中
-     * 第一个遮罩 chunk 产出时才有值的，而第一次 `getFrame` 很可能早于它 ——
-     * 那样就永远不会建，画面全程不透明（实测过）。
-     */
-    private ensureMaskStream(): DirStream | null {
-        if (this.maskStream) {
-            return this.maskStream;
-        }
-        if (!this.maskConfig || this.maskChunks.length === 0) {
-            return null;
-        }
-        this.maskStream = new DirStream(false, this.maskChunks, this.total, this.gop, this.fps,
-            this.window, this.maskConfig, this.replayError);
-        console.info(`[video] 遮罩流就绪：${this.maskChunks.length} 块`);
-        return this.maskStream;
-    }
-
-    /**
-     * 取遮罩流的同一帧（没有遮罩流时返回 `null`）
-     *
-     * 帧号/喂帧位置与颜色流完全一致 —— 两条流是同一批帧编出来的。
-     */
-    private takeMaskFrame(orig: number, feed: number): VideoFrame | null {
-        const mask = this.ensureMaskStream();
-        if (!mask) return null;
-        const pos = mask.toPos(orig);
-        if (mask.needsReset(pos)) mask.resetTo(pos);
-        mask.ensure(feed);
-        return mask.take(orig);
-    }
-
-    /**
-     * 颜色帧 + 遮罩帧 → 带 alpha 的合成帧
-     *
-     * 遮罩帧是一张灰度图（亮度 = 原来的 alpha），这里用 `lumaToAlpha` 把它还原成
-     * alpha，再用 `destination-in` 乘到颜色层上。整个流程都在 canvas 里跑，
-     * 不需要逐像素读回。
-     */
-    private compositeFrameWithMask(color: VideoFrame, mask: VideoFrame): VideoFrame {
-        const w = color.displayWidth;
-        const h = color.displayHeight;
-        if (!this.compositeCanvas || this.compositeCanvas.width !== w || this.compositeCanvas.height !== h) {
-            const canvas = document.createElement("canvas");
-            canvas.width = w;
-            canvas.height = h;
-            this.compositeCanvas = canvas;
-            this.compositeContext = canvas.getContext("2d", { alpha: true }) as CanvasRenderingContext2D;
-        }
-        const ctx = this.compositeContext!;
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.filter = "none";
-        ctx.globalCompositeOperation = "source-over";
-        ctx.clearRect(0, 0, w, h);
-        ctx.drawImage(color, 0, 0, w, h);
-        ctx.globalCompositeOperation = "destination-in";
-        ctx.filter = `url(#${LUMA_TO_ALPHA_FILTER})`;
-        ctx.drawImage(mask, 0, 0, w, h);
-        ctx.filter = "none";
-        ctx.globalCompositeOperation = "source-over";
-        /*
-         * 只做一次自检：从合成结果中间横着读一行，看 alpha 到底有没有变化。
-         * 全 255 说明滤镜/合成没生效（不是遮罩流的问题），全 0 说明遮罩反了。
-         */
-        if (!this.compositeVerified) {
-            this.compositeVerified = true;
-            try {
-                const row = ctx.getImageData(0, Math.floor(h / 2), w, 1).data;
-                let minA = 255;
-                let maxA = 0;
-                for (let i = 3; i < row.length; i += 4) {
-                    minA = Math.min(minA, row[i]!);
-                    maxA = Math.max(maxA, row[i]!);
-                }
-                console.info(`[video] 合成自检：遮罩 ${mask.displayWidth}×${mask.displayHeight}，`
-                    + `合成后中线 alpha ${minA}~${maxA}`
-                    + (minA === maxA ? "（没有变化 —— 滤镜或 destination-in 没生效）" : ""));
-            } catch (e) {
-                console.warn("[video] 合成自检失败（画布可能被污染）", e);
-            }
-        }
-        // 上一帧合成结果已经画完了，先释放
-        this.compositeFrame?.close();
-        this.compositeFrame = new VideoFrame(this.compositeCanvas, {
-            timestamp: color.timestamp,
-            duration: color.duration
-        });
-        return this.compositeFrame;
     }
 
     /** 需要反向流时才创建（反向数据转码完才有） */
@@ -927,15 +770,25 @@ export class VideoRenderingSource {
         };
 
         let encoderConfig: VideoEncoderConfig | null = null;
-        const keepAlpha = false;
-        /*
-         * 双流方案：颜色照常编（H.264 快路径），alpha 另编成一条灰度流。
-         * 单条带 alpha 的流编不出来（`alpha: "keep"` 在 Chrome 上必失败），
-         * 所以这条路由 `maskEncoder` 承担，回放时再合成。
-         */
-        const useMaskStream = wantAlpha && ensureAlphaFilters();
-        if (wantAlpha && !useMaskStream) {
-            console.warn("[video] 环境不支持 canvas 滤镜，透明通道只能丢掉");
+        let keepAlpha = false;
+
+        // 先试带 alpha 的编码器（VP8 / VP9）；一个都不支持就退回普通编码，别把视频搞没了
+        if (wantAlpha) {
+            for (const codec of ["vp8", "vp09.00.10.08"]) {
+                const candidate = makeCandidate(codec, true);
+                const support = await VideoEncoder.isConfigSupported(candidate);
+                if (support.supported) {
+                    encoderConfig = support.config ?? candidate;
+                    keepAlpha = true;
+                    break;
+                }
+            }
+            if (!encoderConfig) {
+                console.warn(
+                    "[video] 这个浏览器编不出带 alpha 的 VP8/VP9（isConfigSupported 全失败），"
+                    + "已退回普通编码 —— 源里的透明区域会变成黑色"
+                );
+            }
         }
 
         // H.264 Baseline（42E0）优先：桌面端普遍有硬件编码 + 硬件解码，编解都最快；
@@ -1023,36 +876,6 @@ export class VideoRenderingSource {
         forwardEncoder.configure(encoderConfig);
         reverseEncoder?.configure(encoderConfig);
 
-        /*
-         * 遮罩流：把每一帧的 alpha 通道当灰度图再编一遍。
-         * 用 DOM canvas —— `ctx.filter = "url(#id)"` 需要文档里的 SVG 滤镜。
-         */
-        let maskEncoder: VideoEncoder | null = null;
-        let maskCanvas: HTMLCanvasElement | null = null;
-        let maskContext: CanvasRenderingContext2D | null = null;
-        if (useMaskStream) {
-            maskCanvas = document.createElement("canvas");
-            maskCanvas.width = width;
-            maskCanvas.height = height;
-            maskContext = maskCanvas.getContext("2d", { alpha: true }) as CanvasRenderingContext2D;
-            const maskCandidate = makeCandidate(encoderConfig.codec, false);
-            maskCandidate.bitrate = Math.max(400_000, Math.round(bitrate * 0.4));
-            const support = await VideoEncoder.isConfigSupported(maskCandidate);
-            if (support.supported) {
-                maskEncoder = new VideoEncoder({
-                    output: (chunk, meta) => {
-                        if (meta?.decoderConfig) this.maskConfig = meta.decoderConfig;
-                        this.maskChunks.push(chunk);
-                    },
-                    error: e => { this.error = e instanceof Error ? e : new Error(String(e)); }
-                });
-                maskEncoder.configure(support.config ?? maskCandidate);
-                console.info(`[video] 透明视频：颜色 + 遮罩双流转码（${encoderConfig.codec} × 2）`);
-            } else {
-                console.warn("[video] 遮罩流编码器不可用，透明通道只能丢掉");
-            }
-        }
-
         const decoder = new VideoDecoder({
             output: source => {
                 const i = index++;
@@ -1069,19 +892,6 @@ export class VideoRenderingSource {
                  */
                 context.clearRect(0, 0, width, height);
                 context.drawImage(source, 0, 0, width, height);
-                if (maskEncoder && maskContext && maskCanvas) {
-                    // alpha → 亮度，编进遮罩流
-                    maskContext.clearRect(0, 0, width, height);
-                    maskContext.filter = `url(#${ALPHA_TO_LUMA_FILTER})`;
-                    maskContext.drawImage(source, 0, 0, width, height);
-                    maskContext.filter = "none";
-                    const maskFrame = new VideoFrame(maskCanvas, {
-                        timestamp: Math.round(i * 1e6 / fps),
-                        duration: Math.round(1e6 / fps)
-                    });
-                    maskEncoder.encode(maskFrame, { keyFrame: i % gop === 0 });
-                    maskFrame.close();
-                }
                 source.close(); // 立刻还给源解码器
                 const scaled = new VideoFrame(canvas as CanvasImageSource, {
                     timestamp: Math.round(i * 1e6 / fps),
@@ -1102,7 +912,6 @@ export class VideoRenderingSource {
         // 只压解码器的话帧会堆在编码器队列里（每帧一张完整图像，几 GB 很轻松）
         const backlogged = () => decoder.decodeQueueSize > 8
             || forwardEncoder.encodeQueueSize > 12
-            || (maskEncoder?.encodeQueueSize ?? 0) > 12
             || (reverseEncoder?.encodeQueueSize ?? 0) > 12;
 
         const startedAt = performance.now();
@@ -1173,7 +982,6 @@ export class VideoRenderingSource {
 
         await settle(decoder.flush(), FLUSH_MS, "decoder.flush");
         await settle(forwardEncoder.flush(), FLUSH_MS, "forwardEncoder.flush");
-        if (maskEncoder) await settle(maskEncoder.flush(), FLUSH_MS, "maskEncoder.flush");
         if (reverseEncoder) await settle(reverseEncoder.flush(), FLUSH_MS, "reverseEncoder.flush");
         this.total = index;
         this.onProgress?.(1, "transcode");
@@ -1320,11 +1128,8 @@ export class VideoRenderingSource {
 
         stream.ensure(feed);
         // 负时间（以及 time 很小）一律给第一帧
-        const color = orig <= 0 && stream.first ? stream.first : stream.take(orig);
-        if (!color) return null;
-        // 双流 alpha：再取同一帧的遮罩，合成出带透明通道的画面
-        const mask = this.takeMaskFrame(orig, feed);
-        return mask ? this.compositeFrameWithMask(color, mask) : color;
+        if (orig <= 0 && stream.first) return stream.first;
+        return stream.take(orig);
     }
 
     /**
@@ -1455,9 +1260,6 @@ export class VideoRenderingSource {
         this.destroyed = true;
         this.forward?.close();
         this.backward?.close();
-        this.maskStream?.close();
-        try { this.compositeFrame?.close(); } catch { }
-        this.compositeFrame = null;
         this.markReady();
         try { this.demuxer.destroy(); } catch { }
     }
