@@ -527,6 +527,8 @@ export class VideoRenderingSource {
     private compositeContext: CanvasRenderingContext2D | null = null;
     /** 上一次合成出来的帧，下一次合成前要 close 掉 */
     private compositeFrame: VideoFrame | null = null;
+    /** 合成自检只做一次 */
+    private compositeVerified = false;
 
     /**
      * 每帧在**源视频**里的时间戳（秒）
@@ -695,13 +697,29 @@ export class VideoRenderingSource {
         }
         if (!this.current) this.current = this.forward;
 
-        // 遮罩流与正向流同构：同一份帧号、同一个 GOP
-        if (this.maskConfig && !this.maskStream) {
-            this.maskStream = new DirStream(false, this.maskChunks, this.total, this.gop, this.fps,
-                this.window, this.maskConfig, this.replayError);
-        }
+        this.ensureMaskStream();
 
         return this.forward;
+    }
+
+    /**
+     * 遮罩流按需创建
+     *
+     * 注意不能在 `ensureForward` 里写成"一次判断"：`maskConfig` 是转码过程中
+     * 第一个遮罩 chunk 产出时才有值的，而第一次 `getFrame` 很可能早于它 ——
+     * 那样就永远不会建，画面全程不透明（实测过）。
+     */
+    private ensureMaskStream(): DirStream | null {
+        if (this.maskStream) {
+            return this.maskStream;
+        }
+        if (!this.maskConfig || this.maskChunks.length === 0) {
+            return null;
+        }
+        this.maskStream = new DirStream(false, this.maskChunks, this.total, this.gop, this.fps,
+            this.window, this.maskConfig, this.replayError);
+        console.info(`[video] 遮罩流就绪：${this.maskChunks.length} 块`);
+        return this.maskStream;
     }
 
     /**
@@ -710,7 +728,7 @@ export class VideoRenderingSource {
      * 帧号/喂帧位置与颜色流完全一致 —— 两条流是同一批帧编出来的。
      */
     private takeMaskFrame(orig: number, feed: number): VideoFrame | null {
-        const mask = this.maskStream;
+        const mask = this.ensureMaskStream();
         if (!mask) return null;
         const pos = mask.toPos(orig);
         if (mask.needsReset(pos)) mask.resetTo(pos);
@@ -746,6 +764,27 @@ export class VideoRenderingSource {
         ctx.drawImage(mask, 0, 0, w, h);
         ctx.filter = "none";
         ctx.globalCompositeOperation = "source-over";
+        /*
+         * 只做一次自检：从合成结果中间横着读一行，看 alpha 到底有没有变化。
+         * 全 255 说明滤镜/合成没生效（不是遮罩流的问题），全 0 说明遮罩反了。
+         */
+        if (!this.compositeVerified) {
+            this.compositeVerified = true;
+            try {
+                const row = ctx.getImageData(0, Math.floor(h / 2), w, 1).data;
+                let minA = 255;
+                let maxA = 0;
+                for (let i = 3; i < row.length; i += 4) {
+                    minA = Math.min(minA, row[i]!);
+                    maxA = Math.max(maxA, row[i]!);
+                }
+                console.info(`[video] 合成自检：遮罩 ${mask.displayWidth}×${mask.displayHeight}，`
+                    + `合成后中线 alpha ${minA}~${maxA}`
+                    + (minA === maxA ? "（没有变化 —— 滤镜或 destination-in 没生效）" : ""));
+            } catch (e) {
+                console.warn("[video] 合成自检失败（画布可能被污染）", e);
+            }
+        }
         // 上一帧合成结果已经画完了，先释放
         this.compositeFrame?.close();
         this.compositeFrame = new VideoFrame(this.compositeCanvas, {
