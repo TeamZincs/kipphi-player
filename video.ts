@@ -486,14 +486,7 @@ export class VideoRenderingSource {
     /** 要不要建反向流（见 {@link VideoSourceOptions.reverse}） */
     private readonly buildReverse: boolean;
     /** 直通模式：不重编码，顺序解源流（见 {@link VideoSourceOptions.sequential}） */
-    /**
-     * 是否走直通（不重编码）
-     *
-     * 除了构造时 `options.sequential`，`init()` 里遇到 VP8/VP9 源也会把它翻成
-     * `true` —— 那些源可能是带 alpha 的 WebM，而 Chrome 的编码器编不出 alpha，
-     * 只能不重编码。
-     */
-    sequential: boolean;
+    readonly sequential: boolean;
     /** 直通模式收下来的源流 chunk */
     private readonly sourceChunks: EncodedVideoChunk[] = [];
     /** 保留 alpha 的开关；`null` = 按源 codec 自动判断（见 {@link VideoSourceOptions.alpha}） */
@@ -548,18 +541,15 @@ export class VideoRenderingSource {
         /*
          * 直通模式：不重编码，直接按顺序解源流
          *
-         * 另外：VP8 / VP9 源可能是带 alpha 的 WebM，而 Chrome 的 WebCodecs 编码器
-         * **不支持** `alpha: "keep"`（实测 `isConfigSupported` 对 vp8 与
-         * vp09.00.10.08 都返回 false），所以重编码必然把透明区域拍成黑色。
-         * 这类源一律走直通，保住 alpha；显式 `alpha: false` 才允许重编码。
+         * 只给 `sequential: true`（录制 / 离线导出）用。曾经试过让 VP8/VP9 源
+         * 自动走这条以保住 alpha，但这条路是"按需 seek + flush"逐个解，没有帧缓存
+         * 也没有预读，回放会一抖一抖、跳帧 —— 播放必须走重编码那条。
+         *
+         * VP8 / VP9 的 alpha 通道暂时只能丢掉：Chrome 的 WebCodecs 编码器
+         * 不支持 `alpha: "keep"`（实测 vp8 / vp09 都是 supported: false），
+         * 只能靠"另编一条 alpha 流再合成"解决，那是另一件事。
          */
-        const alphaCapable = /^vp0?[89]/.test(sourceConfig.codec);
-        if (this.sequential || (alphaCapable && this.alphaOption !== false)) {
-            if (!this.sequential) {
-                console.info("[video] VP8/VP9 源走直通模式（保住可能的 alpha 通道，不重编码）");
-                // collect 之后的取帧/seek 逻辑都以这个标记分流
-                this.sequential = true;
-            }
+        if (this.sequential) {
             await this.collect(sourceConfig);
 
             return;
