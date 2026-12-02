@@ -61,13 +61,18 @@ export interface VideoSourceOptions {
     /** 每个方向最多保留多少帧 @default 12 */
     bufferSize?: number;
     /**
-     * 保留源的 alpha 通道（RGBA 视频），缺省按源自动判断
+     * 保留源的 alpha 通道（RGBA 视频），**缺省自动探测**
      *
-     * 只有 VP8 / VP9 能携带 alpha，H.264 一律丢掉 —— 所以开了之后重编码只用 VP8，
-     * 编码配置带 `alpha: "keep"`。代价很直接：VP8 没有硬件编码，转码明显更慢，
-     * 而且中间画布、编码器都得按带 alpha 的帧来处理。
+     * 只有 VP8 / VP9 能携带 alpha，H.264 一律丢掉 —— 所以开了之后重编码只用
+     * VP8/VP9，编码配置带 `alpha: "keep"`。代价很直接：没有硬件编码，转码明显更慢。
      *
-     * 不写的话按源 codec 判断（只有 `vp8` / `vp09.*` 才可能有 alpha）。
+     * - 不写：先解一帧看源到底有没有 alpha（`I420`/`NV12` = 没有，`RGBA`/`BGRA` = 有），
+     *   有才保留，避免把普通视频也拖进慢路径
+     * - `true`：强制保留
+     * - `false`：强制丢掉
+     *
+     * 浏览器不支持带 alpha 的编码器时会 warn 一声并退回普通编码
+     *（宁可丢透明通道，也不能让整段视频放不出来）。
      */
     alpha?: boolean;
     /**
@@ -642,6 +647,64 @@ export class VideoRenderingSource {
 
     // ==== 转码 ====
 
+    /**
+     * 探测源视频有没有 alpha 通道
+     *
+     * WebM 的 alpha 是独立的 side data（BlockAdditions），容器信息里查不到，
+     * 只能真解一帧看 `VideoFrame.format` —— 带 alpha 的 VP8/VP9 解出来是
+     * `RGBA` / `BGRA` 这类格式，没有则是 `I420` / `NV12`。
+     *
+     * 只读开头 2 秒、拿到第一帧就停；任何失败都当作"没有 alpha"，
+     * 最坏情况只是丢掉透明通道，不会影响视频能不能放。
+     */
+    private async probeAlpha(config: VideoDecoderConfig): Promise<boolean | null> {
+        // 只有 VP8 / VP9 可能带 alpha，别的容器直接跳过
+        if (!config.codec.startsWith("vp8") && !config.codec.startsWith("vp09")) {
+            return false;
+        }
+        let hasAlpha = false;
+        /** 真的解出了至少一帧？（没解出来 = 探测失败，不能当成"没有 alpha"） */
+        let sawFrame = false;
+        let settled = false;
+        const decoder = new VideoDecoder({
+            output: frame => {
+                if (!settled) {
+                    settled = true;
+                    sawFrame = true;
+                    const format = frame.format ?? "";
+                    hasAlpha = format.startsWith("RGBA") || format.startsWith("BGRA")
+                        || format === "ABGR" || format === "ARGB";
+                }
+                frame.close();
+            },
+            error: () => { settled = true; }
+        });
+        try {
+            decoder.configure(config);
+            const reader = this.demuxer.read("video", 0, 2).getReader();
+            while (!settled) {
+                const { done, value } = await reader.read();
+                if (done) {
+                    break;
+                }
+                decoder.decode(value as EncodedVideoChunk);
+            }
+            try {
+                await reader.cancel();
+            } catch {
+                /* 已经拿到帧，取消读流失败无所谓 */
+            }
+        } catch {
+            /* 探测失败当没有 alpha */
+        }
+        try {
+            decoder.close();
+        } catch {
+            /* 已经关了 */
+        }
+        return sawFrame ? hasAlpha : null;
+    }
+
     private async transcode(sourceConfig: VideoDecoderConfig) {
         const gop = this.gop;
         const fps = this.fps;
@@ -651,25 +714,21 @@ export class VideoRenderingSource {
         // 而且 Baseline 没有 B 帧，天然没有重排延迟。不支持再退其它档位、最后退 VP8。
         // 注意 level 要够：720p 是 3600 宏块，Level 3.0（1E）只有 1620，会被直接拒
         /*
-         * RGBA 视频：只有 VP8 / VP9 能携带 alpha 通道，H.264 一律丢掉。
-         * 要不要保留 = 显式开关，否则按源 codec 判断（只有 vp8 / vp09 才可能有）。
-         * 一旦要保留，编码器就只能是 VP8 —— 它没有硬件编码，转码会明显变慢。
+         * RGBA 视频：只有 VP8 / VP9 能携带 alpha，H.264 一律丢掉。
+         *
+         * 缺省**真的解一帧看看有没有 alpha**（`probeAlpha`），而不是看 codec 猜：
+         * 早期按 codec 猜，导致所有 VP8/VP9 源（哪怕本来就没有 alpha）都被强制用
+         * VP8 + `alpha: "keep"` 重编码，浏览器不支持时直接抛"没有可用的视频编码器"。
+         * 现在只有真的带 alpha 才走那条路，而且编码器不支持也会退回普通编码。
          */
-        const keepAlpha = this.alphaOption ?? /^vp0?[89]/.test(sourceConfig.codec);
+        const probed = await this.probeAlpha(sourceConfig);
+        /*
+         * 探测不出来（一帧都没解出来）时按"可能有 alpha"处理：宁可多花一次 VP8 编码，
+         * 也不要默默把透明通道丢掉；编码器不支持会自动退回普通编码。
+         */
+        const wantAlpha = this.alphaOption ?? probed ?? true;
 
-        const codecs = keepAlpha
-            ? ["vp8"]
-            : [...new Set([
-                this.codec,
-                "avc1.42E028", // Baseline L4.0
-                "avc1.42E01F", // Baseline L3.1
-                "avc1.4D4028", // Main L4.0
-                "avc1.640028", // High L4.0
-                "vp8"
-            ])].filter(Boolean) as string[];
-
-        let encoderConfig: VideoEncoderConfig | null = null;
-        for (const codec of codecs) {
+        const makeCandidate = (codec: string, alpha: boolean): VideoEncoderConfig => {
             const candidate: VideoEncoderConfig = {
                 codec,
                 width,
@@ -681,9 +740,48 @@ export class VideoRenderingSource {
             if (codec.startsWith("avc")) {
                 (candidate as VideoEncoderConfig & { avc?: { format: string } }).avc = { format: "avc" };
             }
-            if (keepAlpha) {
+            if (alpha) {
                 (candidate as VideoEncoderConfig & { alpha?: "keep" }).alpha = "keep";
             }
+            return candidate;
+        };
+
+        let encoderConfig: VideoEncoderConfig | null = null;
+        let keepAlpha = false;
+
+        // 先试带 alpha 的编码器（VP8 / VP9）；一个都不支持就退回普通编码，别把视频搞没了
+        if (wantAlpha) {
+            for (const codec of ["vp8", "vp09.00.10.08"]) {
+                const candidate = makeCandidate(codec, true);
+                const support = await VideoEncoder.isConfigSupported(candidate);
+                if (support.supported) {
+                    encoderConfig = support.config ?? candidate;
+                    keepAlpha = true;
+                    break;
+                }
+            }
+            if (!encoderConfig) {
+                console.warn("[video] 这个浏览器不支持带 alpha 的 VP8/VP9 编码，退回普通编码（透明通道会丢）");
+            }
+        }
+
+        // H.264 Baseline（42E0）优先：桌面端普遍有硬件编码 + 硬件解码，编解都最快；
+        // 而且 Baseline 没有 B 帧，天然没有重排延迟。不支持再退其它档位、最后退 VP8。
+        // 注意 level 要够：720p 是 3600 宏块，Level 3.0（1E）只有 1620，会被直接拒
+        const codecs = [...new Set([
+            this.codec,
+            "avc1.42E028", // Baseline L4.0
+            "avc1.42E01F", // Baseline L3.1
+            "avc1.4D4028", // Main L4.0
+            "avc1.640028", // High L4.0
+            "vp8"
+        ])].filter(Boolean) as string[];
+
+        for (const codec of codecs) {
+            if (encoderConfig) {
+                break;
+            }
+            const candidate = makeCandidate(codec, keepAlpha);
             const support = await VideoEncoder.isConfigSupported(candidate);
             if (support.supported) {
                 encoderConfig = support.config ?? candidate;
