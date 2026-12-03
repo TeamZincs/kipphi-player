@@ -1506,9 +1506,12 @@ export async function createVideoSource(
     options: VideoSourceOptions = {}
 ): Promise<VideoFrameSourceLike> {
     const name = typeof source === "string" ? source : source.name;
-    // 粗略按扩展名筛一遍，文件名看不出格式时也探一次（宁可多花一次解码）
-    const maybeAlpha = /\.(webm|mkv)$/i.test(name) || !/\.(mp4|m4v|mov|avi)$/i.test(name);
-    if (maybeAlpha && await probeTransparency(source)) {
+    /*
+     * **不看文件名**：上游（KPA）把拿到的任何视频都包成一个叫 `file.mp4` 的 File，
+     * 按扩展名筛会把所有 webm 都当成 mp4 直接跳过探测。容器探测本身只读 1MB
+     * 文件头，代价可以忽略。
+     */
+    if (await probeTransparency(source)) {
         console.info(`[video] ${name} 带透明通道，使用 <video> 解码（可正常显示 alpha，倒放会退化为逐帧 seek）`);
         return VideoElementSource.from(source, { drift: options.videoDrift });
     }
