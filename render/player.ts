@@ -109,18 +109,91 @@ const DRAG_LAYER = 4;
 const TAP_LAYER = 5;
 const FLICK_LAYER = 6;
 const HIT_EFFECT_LAYER = 7;
-const TEXTURE_BOUNDS_LAYER = 8;
 const NOTE_TYPE_LAYER_MAP = [null, TAP_LAYER, HOLD_LAYER, FLICK_LAYER, DRAG_LAYER]
 /**
  * GPU 模式：图层下标直接当 z 用。
- * 0 是底图/判定线，3~8 是音符层，9 是谱面自己的 UI（combo/进度条/曲名/线号/曲线），
- * 10 是只放帧率和时间的覆盖层 —— 它永远不进特效区间。
+ *
+ * ```
+ * 0        底图（模糊背景 + 压暗）
+ * 1        背景视频
+ * [2, 3)   判定线（没有 zIndex 的线按 zOrder 排序后等间距分槽）
+ * 3~6      hold / drag / tap / flick 音符层
+ * 7        打击特效
+ * 8~15     PhiZone 规定的谱面 UI 层，见下表
+ * 16       只放帧率和时间的覆盖层 —— 它永远不进特效区间
+ * 17       贴图边框 / 线号 / 曲线（调试）
+ * ```
+ *
+ * UI 沿用 PhiZone 的编号：
+ *
+ * ```
+ * 8  暂停按钮           9  Combo 计数器       10 Combo 下的文字   11 分数
+ * 12 标准差与准确率（本项目没有，跳过）
+ * 13 进度条             14 曲目标题           15 等级名称与难度
+ * ```
+ *
+ * UI 元素**共用一个图层画布**，靠 `setDrawZ` 各给一个 z；没有 GPU 上下文时 z 没有
+ * 意义，它们本来就全落在图层 8 上 —— 多开 2D 画布只会多一遍合成，不划算。
+ *
+ * 判定线不能和底图共用 0：谱师写 `zIndex: 2` 时希望它压在背景和视频之上，
+ * 而背景视频是 1。所以底图/视频各占一个整数，线挤在 [2, 3) 里。
  */
 const GPU_Z_BASE = 0;
-const CHART_UI_LAYER = 9;
+/** 底图 */
+const GPU_Z_BACKGROUND = 0;
+/** 背景视频 */
+const GPU_Z_VIDEO = 1;
+/** 判定线 z 区间的下界（含） */
+const GPU_Z_LINE_BASE = 2;
+/** 判定线 z 区间的上界（不含） */
+const GPU_Z_LINE_TOP = 3;
+/** 谱面 UI 的基础图层：暂停按钮，同时也是 2D 模式下所有 UI 的落点 */
+const CHART_UI_LAYER = 8;
+/** 非 global 特效的上界：含 UI 层开始的部分不受影响 */
 const GPU_Z_UI = CHART_UI_LAYER;
-const GPU_Z_OVERLAY = 10;
-const GPU_Z_MAX = 11;
+/* ---- PhiZone 的 8~15 层 ---- */
+/** 8 暂停按钮 */
+const GPU_Z_UI_PAUSE = 8;
+/** 9 Combo 计数器 */
+const GPU_Z_UI_COMBO = 9;
+/** 10 Combo 计数器下方的文字 */
+const GPU_Z_UI_COMBO_TEXT = 10;
+/** 11 分数 */
+const GPU_Z_UI_SCORE = 11;
+// 12 是 PhiZone 的标准差与准确率，本项目没有
+/** 13 进度条 */
+const GPU_Z_UI_BAR = 13;
+/** 14 曲目标题 */
+const GPU_Z_UI_TITLE = 14;
+/** 15 等级名称与难度 */
+const GPU_Z_UI_LEVEL = 15;
+/**
+ * f64 能表示的最大有限值。
+ *
+ * 特效树的范围上界用它：谱师写的 `targetRange` 可能比所有整数层都大，上界卡在
+ * 16 的话 `applyEffects` 会把这种区间当成非法、直接扔掉。HUD 正好压在这个值上，
+ * 而区间不含右端，所以 HUD 依然落在特效范围之外。
+ */
+const GPU_Z_MAX_VALUE = Number.MAX_VALUE;
+/**
+ * 用户 `zIndex` 能到达的最高值：比 f64 上界低一档
+ *
+ * 这个量级上 f64 的 ulp 是 `2^971`。留这一档是为了让 HUD 严格在用户内容之上 ——
+ * 等 z 时谁在上取决于提交顺序（覆盖层比 UI 图层先建），不保险。
+ */
+const GPU_Z_TOP_VALUE = GPU_Z_MAX_VALUE - 2 ** 971;
+/**
+ * HUD（帧率 / 时间）的 z：直接压 f64 上界
+ *
+ * 谱面里的 `zIndex` 是用户写的，见过有人填 1e9、1e30 这种量级；只要 HUD 在
+ * 一个普通整数上，就会被人压住，而 HUD 应该是"永远最上层"。
+ */
+const GPU_Z_HUD = GPU_Z_MAX_VALUE;
+/** 17 贴图边框 / 线号 / 曲线（调试） */
+const GPU_Z_DEBUG = 17;
+const GPU_Z_MAX = 18;
+/** 贴图边框所在的图层（调试），同时也是它的 z */
+const TEXTURE_BOUNDS_LAYER = GPU_Z_DEBUG;
 const NO_LAYER_INDICES = [HOLD_LAYER, DRAG_LAYER, TAP_LAYER, FLICK_LAYER, HIT_EFFECT_LAYER, TEXTURE_BOUNDS_LAYER, CHART_UI_LAYER];
 
 
@@ -174,8 +247,6 @@ export interface PlayerOptions {
     renderer?: RendererPreference;
     /** 复用外部创建好的 GPUDevice（仅 WebGPU 有效） */
     device?: unknown;
-    /** GPU 图层的 z 范围，默认 `[0, 10]` */
-    zRange?: [number, number];
     /**
      * 播放时是否**严格等背景视频解码**，默认 `false`
      *
@@ -422,7 +493,7 @@ export class Player extends EventTarget {
 
     // 不使用无法寻路SVG滤镜的OffscreenCanvas
     // GPU 模式下第一项为 null（不需要中间画布），第二项是 LayerContext2D
-    layers: [HTMLCanvasElement | null, PlayContext2D][] = new Array(10);
+    layers: [HTMLCanvasElement | null, PlayContext2D][] = new Array(GPU_Z_MAX);
     
 
     public height: number;
@@ -450,7 +521,8 @@ export class Player extends EventTarget {
         if (this.gpu) {
             // 图层直接就是 GPU 图层，按 z 排序，不再需要中间画布
             this.context = this.gpu.createLayer(GPU_Z_BASE);
-            this.overlayContext = this.gpu.createLayer(GPU_Z_OVERLAY);
+            // HUD 直接压在 f32 上界：用户传多大的 zIndex 都翻不上去
+            this.overlayContext = this.gpu.createLayer(GPU_Z_HUD);
             for (const index of NO_LAYER_INDICES) {
                 this.layers[index] = [null, this.gpu.createLayer(index)];
             }
@@ -960,10 +1032,15 @@ export class Player extends EventTarget {
             // 虽然还要加个图片，但是如果不clear，在Node环境下，会泄漏很多内存
             context.clearRect(-STANDARD_WIDTH, -height, STANDARD_WIDTH * 2, height * 2);
         }
+        // 底图固定在最底层；判定线从 2 开始，所以底图不能跟线共用 z=0
+        this.setDrawZ(context, GPU_Z_BACKGROUND);
         context.drawImage(this.blurredBackground, -STANDARD_WIDTH / 2, -hh, STANDARD_WIDTH, height);
         // 涂灰色（背景变暗）
         context.fillStyle = "#0008";
         context.fillRect(-27000, -18000, 54000, 36000);
+
+        // 背景视频压在底图之上、判定线之下
+        this.setDrawZ(context, GPU_Z_VIDEO);
 
         // 注意这里是同步的：视频帧要在这之前用 prepareVideo() 等好
         (() => {
@@ -1037,6 +1114,8 @@ export class Player extends EventTarget {
 
         
         // console.log("rendering")
+        // 每帧重算一次判定线的 z：谱面可能刚被编辑过
+        this.assignLineZ();
         const lineQueue = [...chart.judgeLines].sort((a, b) => (a.zOrder ?? 0) - (b.zOrder ?? 0));
         for (let line of this.chart.orphanLines) {
             this.precalculate(identity.translate(STANDARD_WIDTH / 2, hh).scale(1, -this.heightRatio), line, renderingBeats, renderingTime);
@@ -1111,11 +1190,13 @@ export class Player extends EventTarget {
 
             const hw = STANDARD_WIDTH / 2;
 
-            // name
+            // name（PhiZone 14 层：曲目标题）
+            this.setDrawZ(chartUI, GPU_Z_UI_TITLE);
             setTransformAlphaScaleColor(chart.nameAttach, WHITE, identity.translate(-hw + 43, hh - 34))
             chartUI.fillText(title, 0, 0);
 
-            // level
+            // level（PhiZone 15 层：等级名称与难度）
+            this.setDrawZ(chartUI, GPU_Z_UI_LEVEL);
             chartUI.textAlign = "right";
             setTransformAlphaScaleColor(chart.levelAttach, WHITE, identity.translate(hw - 43, hh - 34))
             chartUI.fillText(level, 0, 0);
@@ -1126,16 +1207,20 @@ export class Player extends EventTarget {
 
             const text = score.toFixed(0).padStart(7, "0")
             chartUI.textBaseline = "top";
+            // score（PhiZone 11 层）
+            this.setDrawZ(chartUI, GPU_Z_UI_SCORE);
             setTransformAlphaScaleColor(chart.scoreAttach, WHITE, identity.translate(hw - 39, -hh + 30))
             chartUI.fillText(text, 0, 0);
 
-            // pause
+            // pause（PhiZone 8 层）
+            this.setDrawZ(chartUI, GPU_Z_UI_PAUSE);
             setTransformAlphaScaleColor(chart.pauseAttach, WHITE, identity.translate(-hw + 39, -hh + 30))
             chartUI.fillRect(0, 2, 8, 30)
             chartUI.fillRect(16, 2, 8, 30)
 
 
-            // bar
+            // bar（PhiZone 13 层）
+            this.setDrawZ(chartUI, GPU_Z_UI_BAR);
             const progress = this.time / chart.duration;
             const barWidth = progress * STANDARD_WIDTH;
             setTransformAlphaScaleColor(chart.barAttach, [170, 170, 170], identity.translate(-hw, -hh));
@@ -1148,10 +1233,14 @@ export class Player extends EventTarget {
                 chartUI.textAlign = "center";
                 chartUI.textBaseline = "alphabetic";
 
+                // Combo 数字（PhiZone 9 层）
+                this.setDrawZ(chartUI, GPU_Z_UI_COMBO);
                 chartUI.font = "64px phigros"
                 setTransformAlphaScaleColor(chart.combonumberAttach, WHITE, identity.translate(0, -hh + 50))
                 chartUI.fillText(combo.toString(), 0, 20);
 
+                // Combo 下方文字（PhiZone 10 层）
+                this.setDrawZ(chartUI, GPU_Z_UI_COMBO_TEXT);
                 chartUI.font = "24px phigros";
                 setTransformAlphaScaleColor(chart.comboAttach, WHITE, identity.translate(0, -hh + 95))
                 chartUI.fillText(COMBO_TEXT, 0, 0);
@@ -1256,8 +1345,9 @@ export class Player extends EventTarget {
         }
     }
     renderLineCurve(beats: number) {
-        // 属于谱面 UI，跟着谱面一起被特效处理
+        // 属于谱面 UI，跟着谱面一起被特效处理；调试用，压在 UI 之上
         const context = this.chartUIContext;
+        this.setDrawZ(context, GPU_Z_DEBUG);
         const timeCalculator = this.chart.timeCalculator;
         const curveFPS = this.curveFPS;
 
@@ -1314,6 +1404,7 @@ export class Player extends EventTarget {
     }
     renderLineIDs() {
         const context = this.chartUIContext;
+        this.setDrawZ(context, GPU_Z_DEBUG);
         const map = this.map;
         context.save();
         context.setTransform(this.baseMatrix);
@@ -1342,8 +1433,9 @@ export class Player extends EventTarget {
     }
     renderLine(judgeLine: JudgeLine, beats: number, seconds: number) {
         const context = this.context;
-        // PZP 的 zIndex：设置了就把这条线画到那一层（覆盖 zOrder）；调用方已经 save/restore
-        this.setDrawZ(context, judgeLine.zIndex);
+        // PZP 的 zIndex 优先；没写就用 assignLineZ() 按 zOrder 分到的槽位。
+        // 调用方已经 save/restore，所以这里的 z 不会漏到下一处绘制
+        this.setDrawZ(context, judgeLine.zIndex ?? this.lineZ.get(judgeLine));
         const respack = this.respack;
         const timeCalculator = this.chart.timeCalculator;
         const alpha = judgeLine.alpha;

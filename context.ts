@@ -8,11 +8,11 @@
  *  - 一个图层里画出来的东西默认共享同一个 z，可以随时手动改 `ctx.z` 指定别的 z；
  *  - 图层 API 与 `CanvasRenderingContext2D` 基本一致，另外多了状态机形式的 `tint`；
  *  - 所有绘制都不是即时的：先记录成实例，`flush()` 时统一按 z 排序、合批、实例化绘制；
- *  - z 的归一化完全在着色器里做（uniform 里只有 zMin 和 1/(zMax-zMin)），CPU 只写原始 z。
+ *  - z 只在 CPU 侧参与排序：半透明元素没法用深度测试，着色器里的深度恒为 0。
  *
  * 用法：
  * ```ts
- * const gpu = await AnyGPUContext2D.create({ canvas, backend: "webgl1", zRange: [0, 100] });
+ * const gpu = await AnyGPUContext2D.create({ canvas, backend: "webgl1" });
  *
  * const background = gpu.createLayer(0);
  * const notes = gpu.createLayer(50);
@@ -66,6 +66,8 @@ export interface FlushStats {
     batches: number;
     /** 这一帧真正跑了的特效着色器趟数（blur 这种两趟的算 2；贴回画布不算） */
     effects: number;
+    /** 被 {@linkcode AnyGPUContext2D.debugZRange} 滤掉的实例数（没设过滤时恒为 0） */
+    skipped: number;
 }
 
 /* ------------------------------------------------------------------ *
@@ -146,8 +148,6 @@ export interface AnyGPUContext2DOptions {
     canvas: HTMLCanvasElement | OffscreenCanvas;
     /** 缺省 'auto'：优先 WebGPU，失败则回退 WebGL 1 */
     backend?: BackendKind | "auto";
-    /** z 归一化范围，缺省 [0, 1] */
-    zRange?: [number, number];
     /** 每帧开始时清屏的颜色，null 表示不清屏 */
     clearColor?: ColorLike | null;
     /** 复用外部创建好的 GPUDevice（仅 WebGPU） */
@@ -161,17 +161,25 @@ export interface AnyGPUContext2DOptions {
  *   0..7   四个角点：TL.xy, TR.xy, BL.xy, BR.xy
  *   8..11  uv 矩形：u0, v0, u1, v1
  *   12..15 颜色：r, g, b, a（直通 alpha，着色器里再预乘）
- *   16     z（原始世界坐标，不做归一化）
- *   17     混合模式
- *   18..19 保留
+ *   16     混合模式
+ *   17..19 保留（补齐 stride，16 字节对齐）
+ *
+ * z 不在实例里 —— 它只决定绘制顺序，用 f64 存在 `InstanceBuffer.zs` 里。
  * ========================================================================= */
 
 const INSTANCE_FLOATS = 20;
 const INSTANCE_BYTES = INSTANCE_FLOATS * 4;
 const OFFSET_UV = 8;
 const OFFSET_COLOR = 12;
-const OFFSET_Z = 16;
-const OFFSET_BLEND = 17;
+/**
+ * 混合模式（**只给 CPU 用**，不是顶点属性）
+ *
+ * 渲染时按「连续相同 blend」切批，`drawInstances` 的第二个参数就是它。
+ * 着色器不读它，所以不能声明成 attribute（会被优化掉、location 变成 -1）。
+ * 末尾几个 float 只是补齐 stride（16 字节对齐），没有内容。
+ * z 同理不进顶点属性 —— 只用于 CPU 排序，半透明元素不能用深度测试。
+ */
+const OFFSET_BLEND = 16;
 
 const EPS = 1e-6;
 
@@ -190,6 +198,15 @@ export class Texture {
 
 class InstanceBuffer {
     floats = new Float32Array(INSTANCE_FLOATS * 256);
+    /**
+     * z 的**双精度**副本，与 `floats` 一一对应
+     *
+     * 顶点属性里只能是 float32，但 z 在 CPU 侧要用来排序、做二分区间的边界、
+     * 以及调试过滤，f32 的精度根本不够：`zIndex: 1501.114514` 存成 f32 会变成
+     * `1501.114501953125`，同量级下 ulp 约 1.2e-4，比它更窄的 z 区间就没法表达了。
+     * 所以真正的 z 放这里，属性里那两个分量只是给深度用的（而且当前没人读）。
+     */
+    zs = new Float64Array(256);
     textures: (Texture | null)[] = [];
     count = 0;
 
@@ -204,6 +221,11 @@ class InstanceBuffer {
             const next = new Float32Array(Math.max(needed, this.floats.length * 2));
             next.set(this.floats.subarray(0, this.count * INSTANCE_FLOATS));
             this.floats = next;
+        }
+        if (this.count + 1 > this.zs.length) {
+            const next = new Float64Array(Math.max(this.count + 1, this.zs.length * 2));
+            next.set(this.zs.subarray(0, this.count));
+            this.zs = next;
         }
         const offset = this.count * INSTANCE_FLOATS;
         this.count++;
@@ -483,7 +505,7 @@ interface CompiledEffect {
 
 interface RenderBackend {
     readonly kind: BackendKind;
-    beginFrame(width: number, height: number, zRange: [number, number], clear: RGBA | null): void;
+    beginFrame(width: number, height: number, clear: RGBA | null): void;
     createTexture(source: TextureSource, width: number, height: number): unknown;
     destroyTexture(handle: unknown): void;
     uploadInstances(data: Float32Array, count: number): void;
@@ -519,10 +541,9 @@ attribute vec4 a_c01;         // TL, TR
 attribute vec4 a_c23;         // BL, BR
 attribute vec4 a_uv;          // u0, v0, u1, v1
 attribute vec4 a_color;
-attribute vec2 a_zblend;      // z, blend
+// 混合模式不进着色器：它是 CPU 侧合批的依据（连续相同 blend 才合成一次 draw call）
 
 uniform vec2 u_viewport;
-uniform vec2 u_zRange;        // zMin, 1/(zMax-zMin)
 
 varying vec2 v_uv;
 varying vec4 v_color;
@@ -531,10 +552,11 @@ void main() {
     vec2 p = mix(mix(a_c01.xy, a_c01.zw, a_corner.x), mix(a_c23.xy, a_c23.zw, a_corner.x), a_corner.y);
     vec2 ndc = vec2(p.x / u_viewport.x * 2.0 - 1.0, 1.0 - p.y / u_viewport.y * 2.0);
 
-    // z 的归一化在着色器里完成
-    float z = clamp((a_zblend.x - u_zRange.x) * u_zRange.y, 0.0, 1.0);
-
-    gl_Position = vec4(ndc, z * 2.0 - 1.0, 1.0);
+    /*
+     * 深度恒为 0：z 只用来决定绘制顺序（CPU 侧排序），而半透明的谱面元素
+     * 根本不能用深度测试 —— 只能按画家算法从后往前画。
+     */
+    gl_Position = vec4(ndc, 0.0, 1.0);
     v_uv = mix(a_uv.xy, a_uv.zw, a_corner);
     v_color = a_color;
 }
@@ -723,7 +745,7 @@ class WebGL1Backend implements RenderBackend {
     private readonly gl: WebGLRenderingContext;
     private readonly ext: ANGLE_instanced_arrays;
     private readonly program: WebGLProgram;
-    private readonly uniforms: { viewport: WebGLUniformLocation | null; zRange: WebGLUniformLocation | null; tex: WebGLUniformLocation | null };
+    private readonly uniforms: { viewport: WebGLUniformLocation | null; tex: WebGLUniformLocation | null };
     private readonly attribs: number[] = [];
     private readonly quadBuffer: WebGLBuffer;
     private readonly instanceBuffer: WebGLBuffer;
@@ -765,15 +787,22 @@ class WebGL1Backend implements RenderBackend {
 
         this.uniforms = {
             viewport: gl.getUniformLocation(this.program, "u_viewport"),
-            zRange: gl.getUniformLocation(this.program, "u_zRange"),
             tex: gl.getUniformLocation(this.program, "u_tex"),
         };
         gl.uniform1i(this.uniforms.tex, 0);
 
-        for (const name of ["a_corner", "a_c01", "a_c23", "a_uv", "a_color", "a_zblend"]) {
+        for (const name of ["a_corner", "a_c01", "a_c23", "a_uv", "a_color"]) {
+            /*
+             * 没有被着色器读到的 attribute 会被编译器优化掉，`getAttribLocation`
+             * 返回 -1，后面 enableVertexAttribArray(-1) 会刷 INVALID_VALUE。
+             * 记录成 -1 并在绑定时跳过（见 drawInstances）。
+             */
             this.attribs.push(gl.getAttribLocation(this.program, name));
         }
-        for (const loc of this.attribs) gl.enableVertexAttribArray(loc);
+        // -1 = 被编译器优化掉的 attribute，启用它会刷 INVALID_VALUE
+        for (const loc of this.attribs) {
+            if (loc >= 0) gl.enableVertexAttribArray(loc);
+        }
 
         // 基础网格：triangle-strip 的四个角
         this.quadBuffer = gl.createBuffer()!;
@@ -858,7 +887,7 @@ class WebGL1Backend implements RenderBackend {
         this.gl.deleteTexture(handle as WebGLTexture);
     }
 
-    beginFrame(width: number, height: number, zRange: [number, number], clear: RGBA | null) {
+    beginFrame(width: number, height: number, clear: RGBA | null) {
         const gl = this.gl;
         this.frameWidth = width;
         this.frameHeight = height;
@@ -869,8 +898,6 @@ class WebGL1Backend implements RenderBackend {
         gl.viewport(0, 0, width, height);
         this.useProgram(this.program);
         gl.uniform2f(this.uniforms.viewport, width, height);
-        const span = zRange[1] - zRange[0];
-        gl.uniform2f(this.uniforms.zRange, zRange[0], span === 0 ? 0 : 1 / span);
         gl.activeTexture(gl.TEXTURE0);
     }
 
@@ -945,25 +972,25 @@ class WebGL1Backend implements RenderBackend {
 
         gl.bindTexture(gl.TEXTURE_2D, (texture as WebGLTexture | null) ?? this.white);
 
-        const [corner, c01, c23, uv, color, zblend] = this.attribs;
+        const [corner, c01, c23, uv, color] = this.attribs;
+
+        /** 位置为 -1 说明这个 attribute 被编译器优化掉了，跳过（否则刷 INVALID_VALUE） */
+        const bind = (location: number | undefined, size: number, stride: number, offset: number, divisor: number) => {
+            if (location === undefined || location < 0) return;
+            gl.vertexAttribPointer(location, size, gl.FLOAT, false, stride, offset);
+            ext.vertexAttribDivisorANGLE(location, divisor);
+        };
 
         gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuffer);
-        gl.vertexAttribPointer(corner!, 2, gl.FLOAT, false, 8, 0);
-        ext.vertexAttribDivisorANGLE(corner!, 0);
+        bind(corner, 2, 8, 0, 0);
 
         gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
         const offset = first * INSTANCE_BYTES;
         const stride = INSTANCE_BYTES;
-        gl.vertexAttribPointer(c01!, 4, gl.FLOAT, false, stride, offset + 0);
-        gl.vertexAttribPointer(c23!, 4, gl.FLOAT, false, stride, offset + 16);
-        gl.vertexAttribPointer(uv!, 4, gl.FLOAT, false, stride, offset + (OFFSET_UV * 4));
-        gl.vertexAttribPointer(color!, 4, gl.FLOAT, false, stride, offset + (OFFSET_COLOR * 4));
-        gl.vertexAttribPointer(zblend!, 2, gl.FLOAT, false, stride, offset + (OFFSET_Z * 4));
-        ext.vertexAttribDivisorANGLE(c01!, 1);
-        ext.vertexAttribDivisorANGLE(c23!, 1);
-        ext.vertexAttribDivisorANGLE(uv!, 1);
-        ext.vertexAttribDivisorANGLE(color!, 1);
-        ext.vertexAttribDivisorANGLE(zblend!, 1);
+        bind(c01, 4, stride, offset + 0, 1);
+        bind(c23, 4, stride, offset + 16, 1);
+        bind(uv, 4, stride, offset + (OFFSET_UV * 4), 1);
+        bind(color, 4, stride, offset + (OFFSET_COLOR * 4), 1);
 
         ext.drawArraysInstancedANGLE(gl.TRIANGLE_STRIP, 0, 4, count);
     }
@@ -1109,7 +1136,6 @@ class WebGL1Backend implements RenderBackend {
 const WGSL = `
 struct Uniforms {
     viewport: vec2f,
-    zRange: vec2f,      // zMin, 1/(zMax-zMin)
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -1129,13 +1155,12 @@ fn vs(
     @location(2) c23: vec4f,
     @location(3) uv: vec4f,
     @location(4) color: vec4f,
-    @location(5) zblend: vec2f,
 ) -> VSOut {
     var result: VSOut;
     let p = mix(mix(c01.xy, c01.zw, corner.x), mix(c23.xy, c23.zw, corner.x), corner.y);
     let ndc = vec2f(p.x / u.viewport.x * 2.0 - 1.0, 1.0 - p.y / u.viewport.y * 2.0);
-    let z = clamp((zblend.x - u.zRange.x) * u.zRange.y, 0.0, 1.0);
-    result.position = vec4f(ndc, z, 1.0);
+    // 深度恒为 0：顺序由 CPU 排序决定，半透明元素用不了深度测试
+    result.position = vec4f(ndc, 0.0, 1.0);
     result.uv = mix(uv.xy, uv.zw, corner);
     result.color = color;
     return result;
@@ -1296,7 +1321,6 @@ class WebGPUBackend implements RenderBackend {
                             { shaderLocation: 2, offset: 16, format: "float32x4" },
                             { shaderLocation: 3, offset: 32, format: "float32x4" },
                             { shaderLocation: 4, offset: 48, format: "float32x4" },
-                            { shaderLocation: 5, offset: 64, format: "float32x2" },
                         ],
                     },
                 ],
@@ -1305,8 +1329,8 @@ class WebGPUBackend implements RenderBackend {
             primitive: { topology: "triangle-strip" },
         }));
 
-        const uniformBuffer = dev.createBuffer({ size: 16, usage: 0x40 | 0x8 }); // UNIFORM | COPY_DST
-        const uniformData = new Float32Array(4);
+        const uniformBuffer = dev.createBuffer({ size: 8, usage: 0x40 | 0x8 }); // UNIFORM | COPY_DST
+        const uniformData = new Float32Array(2);
 
         const quadBuffer = dev.createBuffer({
             size: 32,
@@ -1375,17 +1399,14 @@ class WebGPUBackend implements RenderBackend {
         textureHandle.texture.destroy();
     }
 
-    beginFrame(width: number, height: number, zRange: [number, number], clear: RGBA | null) {
+    beginFrame(width: number, height: number, clear: RGBA | null) {
         const device = this.device;
 
         // 上一帧已经 submit 完了，现在销毁退役的 buffer 才是安全的
         this.sweepRetiredBuffers();
 
-        const span = zRange[1] - zRange[0];
         this.uniformData[0] = width;
         this.uniformData[1] = height;
-        this.uniformData[2] = zRange[0];
-        this.uniformData[3] = span === 0 ? 0 : 1 / span;
         device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData);
 
         // pass 延迟到真正开始画的时候再开：有特效时整帧都画在离屏纹理上，
@@ -2127,8 +2148,9 @@ export class LayerContext2D {
         f[offset + OFFSET_COLOR + 1] = color[1];
         f[offset + OFFSET_COLOR + 2] = color[2];
         f[offset + OFFSET_COLOR + 3] = color[3];
-        f[offset + OFFSET_Z] = this.state.z;
         f[offset + OFFSET_BLEND] = this.state.blend;
+        // z 不进顶点属性，单独存 f64（排序/过滤/分区都读它）
+        buffer.zs[offset / INSTANCE_FLOATS] = this.state.z;
     }
 
     /** 三角形等于「BR 与 BL 重合」的四边形 */
@@ -2323,6 +2345,10 @@ export class AnyGPUContext2D {
     private readonly layerList: LayerContext2D[] = [];
 
     private combinedScratch: Float32Array = new Float32Array(0);
+    /** 合批后每个实例的 f64 z（与 `combinedScratch` 一一对应） */
+    private combinedZScratch: Float64Array = new Float64Array(0);
+    /** 排序后每个实例的 f64 z（特效分区的二分查找用） */
+    private sortedZ: Float64Array = new Float64Array(0);
     private sortedScratch: Float32Array = new Float32Array(0);
     /** 与 sortedScratch 一一对应的纹理引用 */
     private sortedTextures: (Texture | null)[] = [];
@@ -2340,6 +2366,20 @@ export class AnyGPUContext2D {
     private readonly compiledShaders = new Map<EffectShader, CompiledEffect>();
     /** 这一帧的特效区间树（每帧只收一个根区间，结构由调用方组装好） */
     private effectRoot: EffectRange | null = null;
+    /**
+     * 调试用：只画 z 落在给定二元组里（含第一个、不含第二个），`null` 表示不过滤
+     *
+     * 过滤发生在合批之前、特效分区之前，所以剩下的内容**照常过着色器**——
+     * 想单独看某一层被某个 effect 处理成什么样时，把它设成那一层的区间即可，
+     * 比如 `gpu.debugZRange = [8, 9]` 只看暂停按钮那一层。
+     *
+     * 比较用的是实例的 **f64** z（见 {@linkcode InstanceBuffer.zs}），两端严格按
+     * "含起点、不含终点"判断，窗口写得再窄也不会因为舍入误差漏掉实例。
+     *
+     * 被滤掉的实例不会产生离屏渲染（空区间直接跳过），代价基本为零。
+     * 注意它只作用于 `flush()` 的绘制，不影响状态机、也不影响图层记录。
+     */
+    debugZRange: [number, number] | null = null;
     /** 后处理用的离屏纹理池：按需增长，用完归还，下一帧接着用 */
     private targetPool: unknown[] = [];
     /** 池子里当前已占用的数量（LIFO 归还） */
@@ -2355,7 +2395,6 @@ export class AnyGPUContext2D {
     private constructor(
         readonly canvas: HTMLCanvasElement | OffscreenCanvas,
         backend: RenderBackend,
-        private range: [number, number],
         public clearColor: RGBA | null,
     ) {
         this.backend = backend;
@@ -2364,7 +2403,6 @@ export class AnyGPUContext2D {
     static async create(options: AnyGPUContext2DOptions): Promise<AnyGPUContext2D> {
         const canvas = options.canvas;
         const preferred = options.backend ?? "auto";
-        const range: [number, number] = options.zRange ?? [0, 1];
         const clear = options.clearColor === undefined ? [0, 0, 0, 0] as RGBA
             : options.clearColor === null ? null
                 : parseColor(options.clearColor);
@@ -2381,7 +2419,7 @@ export class AnyGPUContext2D {
         }
         if (!backend) backend = new WebGL1Backend(canvas);
 
-        return new AnyGPUContext2D(canvas, backend, range, clear);
+        return new AnyGPUContext2D(canvas, backend, clear);
     }
 
     /**
@@ -2390,19 +2428,15 @@ export class AnyGPUContext2D {
      */
     static createWebGL1(options: AnyGPUContext2DOptions): AnyGPUContext2D {
         const canvas = options.canvas;
-        const range: [number, number] = options.zRange ?? [0, 1];
         const clear = options.clearColor === undefined ? [0, 0, 0, 0] as RGBA
             : options.clearColor === null ? null
                 : parseColor(options.clearColor);
-        return new AnyGPUContext2D(canvas, new WebGL1Backend(canvas), range, clear);
+        return new AnyGPUContext2D(canvas, new WebGL1Backend(canvas), clear);
     }
 
     get kind(): BackendKind { return this.backend.kind; }
     get width() { return this.canvas.width; }
     get height() { return this.canvas.height; }
-
-    get zRange(): [number, number] { return this.range; }
-    set zRange(value: [number, number]) { this.range = [value[0], value[1]]; }
 
     get layers(): readonly LayerContext2D[] { return this.layerList; }
 
@@ -2667,34 +2701,78 @@ export class AnyGPUContext2D {
         const width = Math.max(1, this.canvas.width);
         const height = Math.max(1, this.canvas.height);
 
-        this.backend.beginFrame(width, height, this.range, this.clearColor);
+        this.backend.beginFrame(width, height, this.clearColor);
         this.effectPasses = 0;
 
-        let total = 0;
+        let recorded = 0;
         let batches = 0;
-        for (const layer of this.layerList) total += layer.buffer.count;
+        for (const layer of this.layerList) recorded += layer.buffer.count;
 
-        if (total > 0) {
-            const combined = this.ensure(this.combinedScratch, total * INSTANCE_FLOATS);
+        /** 合批后的 f64 z（与 `combinedScratch` 一一对应；排序/分区都用它） */
+        let combinedZ = this.combinedZScratch;
+
+        // 合批后的实例数。调试过滤会把它压得比 `recorded` 小
+        let total = 0;
+        const textures: (Texture | null)[] = new Array(recorded);
+
+        if (recorded > 0) {
+            const combined = this.ensure(this.combinedScratch, recorded * INSTANCE_FLOATS);
             this.combinedScratch = combined;
+            combinedZ = this.ensureZ(this.combinedZScratch, recorded);
+            this.combinedZScratch = combinedZ;
 
-            const textures: (Texture | null)[] = new Array(total);
-            let index = 0;
+            /*
+             * 只保留 z 落在 debugZRange 里的实例。
+             *
+             * 放在合批之前（也就是特效分区之前），这样被滤掉的实例根本不参与
+             * 排序和离屏渲染，而留下来的照常走特效链。
+             *
+             * 比较用的是 `buffer.zs` 里的 **f64** z，不是顶点属性里那份 f32：
+             * f32 在 1501 附近的 ulp 约 1.2e-4，`zIndex: 1501.114514` 存进去会变成
+             * 1501.114501953125，比 1501.11451 还小一点点 —— 窗口稍微窄一点就
+             * 查不到东西了。f64 没有这个问题，边界可以严格比较。
+             */
+            const filter = this.debugZRange;
             for (const layer of this.layerList) {
                 const count = layer.buffer.count;
                 if (count === 0) continue;
-                combined.set(layer.buffer.floats.subarray(0, count * INSTANCE_FLOATS), index * INSTANCE_FLOATS);
-                for (let i = 0; i < count; i++) textures[index + i] = layer.buffer.textures[i] ?? null;
-                index += count;
+                const floats = layer.buffer.floats;
+                const zs = layer.buffer.zs;
+                if (!filter) {
+                    // 没有调试过滤时保持原来的整块拷贝，不改热路径
+                    combined.set(floats.subarray(0, count * INSTANCE_FLOATS), total * INSTANCE_FLOATS);
+                    combinedZ.set(zs.subarray(0, count), total);
+                    for (let i = 0; i < count; i++) textures[total + i] = layer.buffer.textures[i] ?? null;
+                    total += count;
+                    continue;
+                }
+                for (let i = 0; i < count; i++) {
+                    const z = zs[i]!;
+                    if (!(z >= filter[0] && z < filter[1])) continue;
+                    const source = i * INSTANCE_FLOATS;
+                    combined.set(
+                        floats.subarray(source, source + INSTANCE_FLOATS),
+                        total * INSTANCE_FLOATS
+                    );
+                    combinedZ[total] = z;
+                    textures[total] = layer.buffer.textures[i] ?? null;
+                    total++;
+                }
             }
+        }
+
+        if (total > 0) {
+            const combined = this.combinedScratch;
 
             // z 稳定排序：同 z 的绘制保持记录顺序
             const order = new Array<number>(total);
             for (let i = 0; i < total; i++) order[i] = i;
-            order.sort((a, b) => combined[a * INSTANCE_FLOATS + OFFSET_Z]! - combined[b * INSTANCE_FLOATS + OFFSET_Z]!);
+            order.sort((a, b) => combinedZ[a]! - combinedZ[b]!);
 
             const sorted = this.ensure(this.sortedScratch, total * INSTANCE_FLOATS);
             this.sortedScratch = sorted;
+            const sortedZ = this.ensureZ(this.sortedZ, total);
+            this.sortedZ = sortedZ;
             const sortedTextures = this.ensureTextures(total);
             this.sortedTextures = sortedTextures;
 
@@ -2702,6 +2780,7 @@ export class AnyGPUContext2D {
                 const source = order[k]!;
                 const offset = source * INSTANCE_FLOATS;
                 sorted.set(combined.subarray(offset, offset + INSTANCE_FLOATS), k * INSTANCE_FLOATS);
+                sortedZ[k] = combinedZ[source]!;
                 sortedTextures[k] = textures[source] ?? null;
             }
 
@@ -2728,7 +2807,7 @@ export class AnyGPUContext2D {
         // 必须在 endFrame 之后：本帧可能还有实例引用着它们。
         this.sweepTextures();
 
-        return { instances: total, batches, effects: this.effectPasses };
+        return { instances: total, batches, effects: this.effectPasses, skipped: recorded - total };
     }
 
     /** 把 [first, first + count) 按「纹理 + 混合模式」切批，画进 target */
@@ -2892,13 +2971,14 @@ export class AnyGPUContext2D {
         this.targetUsed -= intermediates;
     }
 
-    /** 第一个 z >= value 的实例下标（sortedScratch 已按 z 升序） */
+    /** 第一个 z >= value 的实例下标（`sortedZ` 已按 z 升序） */
     private firstInstanceFrom(value: number): number {
         let low = 0;
         let high = this.sortedCount;
+        const sortedZ = this.sortedZ;
         while (low < high) {
             const mid = (low + high) >>> 1;
-            if (this.sortedScratch[mid * INSTANCE_FLOATS + OFFSET_Z]! < value) low = mid + 1;
+            if (sortedZ[mid]! < value) low = mid + 1;
             else high = mid;
         }
         return low;
@@ -2934,6 +3014,14 @@ export class AnyGPUContext2D {
         let size = buffer.length || INSTANCE_FLOATS * 256;
         while (size < length) size *= 2;
         return new Float32Array(size);
+    }
+
+    /** z 的 f64 侧数组扩容（元素个数，不是 float 个数） */
+    private ensureZ(buffer: Float64Array, count: number): Float64Array {
+        if (buffer.length >= count) return buffer;
+        let size = buffer.length || 256;
+        while (size < count) size *= 2;
+        return new Float64Array(size);
     }
 
     private ensureTextures(count: number): (Texture | null)[] {
