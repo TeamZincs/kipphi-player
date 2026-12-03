@@ -4162,6 +4162,8 @@ export class Player extends EventTarget {
      */
     private noteClipSpanX: [number, number] | null = null;
 
+
+
     /**
      * 本帧被视频附着的判定线（视频是列表，可能有好几条）
      *

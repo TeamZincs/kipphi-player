@@ -716,70 +716,6 @@ export class VideoRenderingSource {
 
     // ==== 转码 ====
 
-    /**
-     * 探测源视频有没有 alpha 通道
-     *
-     * WebM 的 alpha 是独立的 side data（BlockAdditions），容器信息里查不到，
-     * 只能真解一帧看 `VideoFrame.format` —— 带 alpha 的 VP8/VP9 解出来是
-     * `RGBA` / `BGRA` 这类格式，没有则是 `I420` / `NV12`。
-     *
-     * 只读开头 2 秒、拿到第一帧就停；任何失败都当作"没有 alpha"，
-     * 最坏情况只是丢掉透明通道，不会影响视频能不能放。
-     */
-    private async probeAlpha(config: VideoDecoderConfig): Promise<boolean | null> {
-        // 只有 VP8 / VP9 可能带 alpha，别的容器直接跳过
-        if (!config.codec.startsWith("vp8") && !config.codec.startsWith("vp09")) {
-            return false;
-        }
-        let hasAlpha = false;
-        /** 真的解出了至少一帧？（没解出来 = 探测失败，不能当成"没有 alpha"） */
-        let sawFrame = false;
-        let settled = false;
-        const decoder = new VideoDecoder({
-            output: frame => {
-                if (!settled) {
-                    settled = true;
-                    sawFrame = true;
-                    const format = frame.format ?? "";
-                    hasAlpha = format.startsWith("RGBA") || format.startsWith("BGRA")
-                        || format === "ABGR" || format === "ARGB";
-                    /*
-                     * 只打一次，方便排查"为什么这段视频不透明"。
-                     * 注意 `I420` 并不等于源没有 alpha（见 transcode 里的说明）。
-                     */
-                    console.info(`[video] 探针：解码出的帧格式 ${format || "(未知)"}，`
-                        + `探针结论 ${hasAlpha ? "带 alpha" : "看不到 alpha"}`);
-                }
-                frame.close();
-            },
-            error: () => { settled = true; }
-        });
-        try {
-            decoder.configure(config);
-            const reader = this.demuxer.read("video", 0, 2).getReader();
-            while (!settled) {
-                const { done, value } = await reader.read();
-                if (done) {
-                    break;
-                }
-                decoder.decode(value as EncodedVideoChunk);
-            }
-            try {
-                await reader.cancel();
-            } catch {
-                /* 已经拿到帧，取消读流失败无所谓 */
-            }
-        } catch {
-            /* 探测失败当没有 alpha */
-        }
-        try {
-            decoder.close();
-        } catch {
-            /* 已经关了 */
-        }
-        return sawFrame ? hasAlpha : null;
-    }
-
     private async transcode(sourceConfig: VideoDecoderConfig) {
         const gop = this.gop;
         const fps = this.fps;
@@ -791,21 +727,9 @@ export class VideoRenderingSource {
         /*
          * RGBA 视频：只有 VP8 / VP9 能携带 alpha，H.264 一律丢掉。
          *
-         * 缺省**真的解一帧看看有没有 alpha**（`probeAlpha`），而不是看 codec 猜：
-         * 早期按 codec 猜，导致所有 VP8/VP9 源（哪怕本来就没有 alpha）都被强制用
-         * VP8 + `alpha: "keep"` 重编码，浏览器不支持时直接抛"没有可用的视频编码器"。
-         * 现在只有真的带 alpha 才走那条路，而且编码器不支持也会退回普通编码。
-         */
-        const probed = await this.probeAlpha(sourceConfig);
-        /*
-         * **不能只信探针**：WebM 的 alpha 存在 BlockAdditions 侧数据里，容器里的
-         * `alpha_mode` 在 WebCodecs 的 config 里根本看不到，`VideoDecoder` 解出来的
-         * `frame.format` 常常还是 `I420` —— 于是"探针说没有"并不代表真的没有
-         *（kum 的 siren.webm 就是这样：ffprobe 报 alpha_mode=1、无头 Chrome 读回
-         *  alpha 平面有 50%~90% 透明，但探针看到的格式并没有 alpha）。
-         *
-         * 所以：VP8 / VP9 源一律先试带 alpha 的编码；编不出来再退回普通编码，
-         * 那条路会 warn，不会像最早那样把整段视频搞没。
+         * 能不能保留按源 codec 判断（`vp8` / `vp09.*` 才可能有 alpha）：
+         * WebCodecs 的 `VideoDecoder` 解 VP9-alpha 时只给 `NV12`，
+         * `frame.format` 里看不出 alpha，所以"解一帧看看"这条路不可靠。
          */
         const alphaCapable = /^vp0?[89]/.test(sourceConfig.codec);
         const wantAlpha = this.alphaOption ?? alphaCapable;
