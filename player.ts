@@ -2941,8 +2941,23 @@ export class Player extends EventTarget {
         context.fillStyle = "#0008";
         context.fillRect(-27000, -18000, 54000, 36000);
 
-        // 背景视频压在底图之上、判定线之下
-        this.setDrawZ(context, GPU_Z_VIDEO);
+        /*
+         * 被视频附着的判定线：本帧要"当作贴图"用，所以必须在画视频之前
+         * precalculate —— 视频用的是那条线的 `renderMatrix`（含父线链），
+         * 正常流程里 precalculate 排在视频之后（lineQueue 那一轮）。
+         * 顺带：这条线不能被"空线优化"跳过，否则 renderMatrix 是上一帧的陈旧值。
+         */
+        const activeVideoNode = chart.video ? chart.video.name.getNodeAt(renderingBeats) : null;
+        const attachIndex = activeVideoNode?.attach?.line;
+        this.attachedVideoLine = attachIndex === undefined || attachIndex === null
+            ? null
+            : (chart.judgeLines.find(line => line.id === attachIndex) ?? chart.judgeLines[attachIndex] ?? null);
+        for (const line of this.chart.orphanLines) {
+            this.precalculate(
+                identity.translate(STANDARD_WIDTH / 2, hh).scale(1, -this.heightRatio),
+                line, renderingBeats, renderingTime
+            );
+        }
 
         // 注意这里是同步的：视频帧要在这之前用 prepareVideo() 等好
         (() => {
@@ -2967,33 +2982,133 @@ export class Player extends EventTarget {
             if (!fr) {
                 return;
             }
+            /*
+             * PZP 的视频增强：
+             * - `zIndex` 决定这一段的层级，缺省是背景视频那一层（压在底图之上、判定线之下）
+             * - `attach` 把视频钉到某条判定线上：位置/旋转/透明度/色调按因子跟随，
+             *   scaleX/scaleY 按各自的 mode 跟随（0 不跟 / 1 缩放 / 2 裁剪）
+             *
+             * 裁剪（mode 2）在 GPU 图层上没有 clip 支持，这里按「缩放」处理 —— 见下方注释。
+             */
+            const attach = videoNode.attach;
+            // 画视频之前就算好了（那条线已经 precalculate 过）
+            const attachedLine = this.attachedVideoLine;
+
             // 注意 save/restore 必须配对：GPU 模式下 tint 也在状态机里，
             // 提前 return 会把 dim/alpha 泄漏到后面的判定线和音符上
             context.save()
-            context.globalAlpha = alpha; // 不用除以255
+            this.setDrawZ(context, videoNode.zIndex ?? GPU_Z_VIDEO);
+            /*
+             * `alphaFactor` 是"与线的透明度相乘"的系数。谱面里 0 表示**没填**
+             * （PZP 的编辑器会把没设置的数值因子写成 0），照字面乘会把整段视频
+             * 乘成完全透明 —— Nap 的第二个视频就是 `alphaFactor: 0`：attach 还没
+             * 实现时它按整屏铺、能正常显示，实现之后直接消失了。所以 0 一律当 1。
+             */
+            /*
+             * 透明度：PZP 的 `Video.update` 每帧都会用视频自己的 alpha 覆盖
+             * `updateAttach` 算出来的那一个（line 先更新、video 后更新），
+             * 所以 `alphaFactor` / 线的 alpha 实际上都不生效 —— 这里照可观测量实现。
+             */
+            context.globalAlpha = alpha;
             tinter.setDim(context, dim);
+            // 色调：PZP 是"按 tintFactor 从白色往线的颜色插值"，0 = 不上色
+            const tintFactor = attach?.tintFactor ?? 1;
+            if (attachedLine && tintFactor !== 0) {
+                /*
+                 * 这里必须自己算颜色：`judgeLine.color` 只有 `renderLine` 画过线
+                 * 之后才有值，而视频排在判定线之前画（线还可能被 appearanceOnAttach
+                 * 隐藏、或走的是自定义贴图分支），直接读会拿到 undefined。
+                 */
+                const color = this.lineRenderColor(
+                    attachedLine,
+                    attachedLine.extendedLayer.color
+                        ?.getValueAtBySecs(renderingBeats, renderingTime, timeCalculator)
+                        ?? [200, 200, 120],
+                );
+                tinter.setTint(context, [
+                    color[0] * tintFactor + 255 * (1 - tintFactor),
+                    color[1] * tintFactor + 255 * (1 - tintFactor),
+                    color[2] * tintFactor + 255 * (1 - tintFactor),
+                ]);
+            }
+            /*
+             * 附着时的位置/旋转，完全照 PZP 的 `Video.updateAttach`：
+             *
+             *   位置 = 屏幕中心 + 线的世界坐标 × positionX/YFactor
+             *   旋转 = -线的旋转 × rotationFactor
+             *
+             * 因子是 `?? 1`，**0 就是 0**（"不跟随"）—— Nap 那个 attach 全写 0，
+             * 所以在 PZP 里它其实钉在屏幕中心、不跟 2 号线走。之前我用线的矩阵
+             * 直接当视频的坐标系，两个问题一起犯了：既没算居中（跑到左上角），
+             * 又把 0 当成"跟随"。
+             */
+            if (attachedLine) {
+                const positionXFactor = attach?.positionXFactor ?? 1;
+                const positionYFactor = attach?.positionYFactor ?? 1;
+                const rotationFactor = attach?.rotationFactor ?? 1;
+                // 世界坐标（设备像素）换回谱面单位；谱面 y 向上，屏幕 y 向下
+                const worldX = (attachedLine.transformedX - STANDARD_WIDTH / 2) / this.heightRatio;
+                const worldY = (hh - attachedLine.transformedY) / this.heightRatio;
+                context.setTransform(this.baseMatrix);
+                context.translate(
+                    STANDARD_WIDTH / 2 + worldX * positionXFactor,
+                    hh - worldY * positionYFactor,
+                );
+                context.rotate(-attachedLine.rotate * rotationFactor);
+            }
             const origWidth = fr.displayWidth;
             const origHeight = fr.displayHeight;
+            /** 视频在屏幕上的宽高（按 scale 模式算好，后面统一画） */
+            let drawWidth = STANDARD_WIDTH;
+            let drawHeight = height;
             switch (videoScale) {
-                case VideoScale.cropCenter:{
+                case VideoScale.cropCenter: {
                     const ratio = (origWidth / origHeight) > (STANDARD_WIDTH / height) ? (height / origHeight) : (STANDARD_WIDTH / origWidth);
-                    const h = origHeight * ratio;
-                    const w = origWidth * ratio;
-                    context.drawImage(fr, -w / 2, -h / 2, w, h);
+                    drawHeight = origHeight * ratio;
+                    drawWidth = origWidth * ratio;
                     break;
                 }
-                case VideoScale.fit:{
-                    context.drawImage(fr, -STANDARD_WIDTH / 2, -height / 2, STANDARD_WIDTH, height);
+                case VideoScale.fit:
                     break;
-                }
-                case VideoScale.inside:{
+                case VideoScale.inside: {
                     const ratio = (origWidth / origHeight) < (STANDARD_WIDTH / height) ? (height / origHeight) : (STANDARD_WIDTH / origWidth);
-                    const h = origHeight * ratio;
-                    const w = origWidth * ratio;
-                    context.drawImage(fr, -w / 2, -h / 2, w, h);
+                    drawHeight = origHeight * ratio;
+                    drawWidth = origWidth * ratio;
+                    break;
                 }
             }
-            
+            if (attachedLine && attach) {
+                /*
+                 * PZP 用 mask 裁视频：scaleXMode 2 → 裁到"线的显示宽度"，
+                 * 3 → 裁到 宽度×scaleX；scaleYMode 2 → 高度×scaleY。
+                 * 我们没有 mask，用 drawImage 的源矩形把中间那块裁出来，效果等价
+                 * （只对轴对齐的情况成立，附着视频正好是轴对齐的）。
+                 */
+                const lineScaleX = attach.scaleXMode === 0 ? 1 : attachedLine.scaleX;
+                const lineScaleY = attach.scaleYMode === 0 ? 1 : attachedLine.scaleY;
+                const lineWidth = BASE_LINE_LENGTH * lineScaleX * this.ratio;
+                const limitWidth = attach.scaleXMode === 2 ? lineWidth
+                    : attach.scaleXMode === 3 ? drawWidth * lineScaleX
+                    : drawWidth;
+                const limitHeight = attach.scaleYMode === 2 ? drawHeight * lineScaleY : drawHeight;
+                const visibleWidth = Math.min(drawWidth, limitWidth);
+                const visibleHeight = Math.min(drawHeight, limitHeight);
+                const sourceWidth = origWidth * (visibleWidth / drawWidth);
+                const sourceHeight = origHeight * (visibleHeight / drawHeight);
+                context.drawImage(
+                    fr,
+                    (origWidth - sourceWidth) / 2, (origHeight - sourceHeight) / 2,
+                    sourceWidth, sourceHeight,
+                    -visibleWidth / 2, -visibleHeight / 2,
+                    visibleWidth, visibleHeight,
+                );
+            } else {
+                // 没有附着：整屏铺，和以前一样以屏幕中心为锚
+                context.drawImage(fr, -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
+            }
+            if (attachedLine && tintFactor !== 0) {
+                tinter.clearTint(context);
+            }
             context.restore()
         })();
 
@@ -3019,9 +3134,7 @@ export class Player extends EventTarget {
         // 每帧重算一次判定线的 z：谱面可能刚被编辑过
         this.assignLineZ();
         const lineQueue = [...chart.judgeLines].sort((a, b) => (a.zOrder ?? 0) - (b.zOrder ?? 0));
-        for (let line of this.chart.orphanLines) {
-            this.precalculate(identity.translate(STANDARD_WIDTH / 2, hh).scale(1, -this.heightRatio), line, renderingBeats, renderingTime);
-        }
+        // precalculate 已经在画视频之前跑过（视频要读附着线的 renderMatrix）
         for (let line of lineQueue) {
             if (line.optimized) {
                 continue;
@@ -3214,7 +3327,15 @@ export class Player extends EventTarget {
         
         const timeCalculator = this.chart.timeCalculator
         const alpha = judgeLine.getStackedValueBySeconds("alpha", beats, seconds, timeCalculator);
-        if (judgeLine.nnLists.size === 0 && judgeLine.hnLists.size === 0 && alpha <= 0 && judgeLine.children.size === 0 && !judgeLine.hasAttachUI) {
+        /*
+         * 空线优化：没有音符、透明、没有子线、没挂 UI 的线不参与渲染。
+         *
+         * 但**被视频附着的线**必须留着 —— 视频要挂在它的坐标系上，
+         * `renderMatrix`/`transformedX` 都只能靠 precalculate 算出来。
+         */
+        if (judgeLine.nnLists.size === 0 && judgeLine.hnLists.size === 0 && alpha <= 0
+            && judgeLine.children.size === 0 && !judgeLine.hasAttachUI
+            && judgeLine !== this.attachedVideoLine) {
             judgeLine.optimized = true;
             return;
         } else {
@@ -3395,17 +3516,34 @@ export class Player extends EventTarget {
         const transformedY = judgeLine.transformedY;
         const mat = this.baseMatrix.transform(myMatrix).scale(1, -1)
         context.setTransform(mat);
-        this.layers[HOLD_LAYER][1].setTransform(mat);
-        this.layers[DRAG_LAYER][1].setTransform(mat);
-        this.layers[TAP_LAYER][1].setTransform(mat);
-        this.layers[FLICK_LAYER][1].setTransform(mat);
-        this.layers[TEXTURE_BOUNDS_LAYER][1].setTransform(mat);
 
         // Draw Line
         const scaleX = judgeLine.extendedLayer.scaleX.getValueAtBySecs(beats, seconds, timeCalculator);
         const scaleY = judgeLine.extendedLayer.scaleY.getValueAtBySecs(beats, seconds, timeCalculator);
         judgeLine.scaleX = scaleX;
         judgeLine.scaleY = scaleY;
+
+        /*
+         * PZP 的 `scaleOnNotes`：
+         *
+         * - 0：音符完全不受 scaleX 影响（Phigros 原版行为）
+         * - 1：音符层的横轴跟着 scaleX 一起缩放（位置和宽度都变）
+         * - 2：裁剪 —— 位置不动，只画落在线自身（缩放后）横向范围内的音符。
+         *      GPU 图层没有 clip，做不到把跨界音符"切一半"，所以这里是整颗地取舍，
+         *      真正意义上的裁剪要等图层支持 clip。
+         */
+        const noteMat = judgeLine.scaleOnNotes === 1 ? mat.scale(scaleX, 1) : mat;
+        this.layers[HOLD_LAYER][1].setTransform(noteMat);
+        this.layers[DRAG_LAYER][1].setTransform(noteMat);
+        this.layers[TAP_LAYER][1].setTransform(noteMat);
+        this.layers[FLICK_LAYER][1].setTransform(noteMat);
+        this.layers[TEXTURE_BOUNDS_LAYER][1].setTransform(mat);
+        this.noteClipSpanX = judgeLine.scaleOnNotes === 2
+            ? [
+                -BASE_LINE_LENGTH * judgeLine.anchor[0] * scaleX,
+                BASE_LINE_LENGTH * (1 - judgeLine.anchor[0]) * scaleX,
+            ]
+            : null;
         const anchor = judgeLine.anchor;
         // console.log(scaleX, scaleY, anchor)
 
@@ -3416,7 +3554,21 @@ export class Player extends EventTarget {
 
         const hasText = !!judgeLine.extendedLayer.text;
         const hasUIAttached = judgeLine.hasAttachUI;
+        /**
+         * 被视频附着的线怎么画自己，由 PZP 的 `appearanceOnAttach` 决定
+         *
+         * - `0` 隐藏（缺省）
+         * - `1` 白色
+         * - `2` 默认颜色（FC/AP 指示器色，我们画成 line.png 的金黄色）
+         *
+         * 文字始终照画 —— PZP 只隐藏线本身的精灵（贴图 / line.png）。
+         */
+        const attachedAppearance = judgeLine === this.attachedVideoLine ? judgeLine.appearanceOnAttach : -1;
+        /** 没附着视频时为 -1，行为与以前完全一致 */
+        const hiddenForVideo = attachedAppearance === 0;
+        const whiteForVideo = attachedAppearance === 1;
 
+        // 文字不受影响：PZP 只隐藏线本身的精灵（贴图 / line.png）
         if (hasText && alpha > 0) {
             const textContent = judgeLine.extendedLayer.text.getValueAtBySecs(beats, seconds, timeCalculator) as string;
             context.save();
@@ -3432,12 +3584,14 @@ export class Player extends EventTarget {
             context.fillText(textContent, width * (-anchor[0] + 0.5), height * (anchor[1] - 0.5));
             context.restore();
         }
-        if (!hasText && !hasUIAttached && alpha > 0) {
+        if (!hasText && !hasUIAttached && alpha > 0 && !hiddenForVideo) {
             if (textureName === "line.png") {
-                const lineColor: RGB = judgeLine.color = this.lineRenderColor(
-                    judgeLine,
-                    judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [200, 200, 120],
-                );
+                const lineColor: RGB = judgeLine.color = whiteForVideo
+                    ? [255, 255, 255]
+                    : this.lineRenderColor(
+                        judgeLine,
+                        judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [200, 200, 120],
+                    );
                 context.fillStyle = rgba(...lineColor, alpha / 255)
                 const scaledWidth = BASE_LINE_LENGTH * scaleX;
                 const scaledHeight = LINE_WIDTH * scaleY;
@@ -3447,10 +3601,12 @@ export class Player extends EventTarget {
                 context.save();
                 context.scale(scaleX, scaleY);
                 this.renderedTextures++;
-                const lineColor: RGB = this.lineRenderColor(
-                    judgeLine,
-                    judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [255, 255, 255],
-                );
+                const lineColor: RGB = whiteForVideo
+                    ? [255, 255, 255]
+                    : this.lineRenderColor(
+                        judgeLine,
+                        judgeLine.extendedLayer.color?.getValueAtBySecs(beats, seconds, timeCalculator) ?? [255, 255, 255],
+                    );
                 context.globalAlpha = alpha / 255;
                 const bitmap = this.textureMapping.get(textureName);
                 let texture: ImageBitmap | OffscreenCanvas = bitmap;
@@ -3494,7 +3650,7 @@ export class Player extends EventTarget {
         // Draw Anchor
 
 // #begin(default,simulator)
-        context.drawImage(Images.ANCHOR, -10, -10);
+        if (!hiddenForVideo) context.drawImage(Images.ANCHOR, -10, -10);
 // #end
         // if (this.showsLineID) {
         //     context.save();
@@ -3882,6 +4038,14 @@ export class Player extends EventTarget {
         let length = endpositionY - positionY
         const size = this.noteSize * note.size;
         const half = size / 2;
+        /*
+         * `scaleOnNotes = 2`（裁剪）：位置不动，只画落在线自身横向范围内的音符。
+         * GPU 图层没有 clip，跨界音符做不到"切一半"，这里整颗取舍。
+         */
+        const clipSpan = this.noteClipSpanX;
+        if (clipSpan && (positionX + half < clipSpan[0] || positionX - half > clipSpan[1])) {
+            return;
+        }
         const opac = note.alpha < 255
         context.save();
         // PZP 的 zIndex：设置了就画到那一层，没设置就用音符类型对应的默认层
@@ -4116,6 +4280,22 @@ export class Player extends EventTarget {
 
     /** 本帧每条判定线的 z（`assignLineZ()` 每帧重建） */
     private readonly lineZ = new Map<JudgeLine, number>();
+
+    /**
+     * 当前正在渲染的那条线的横向可见范围（谱面坐标）
+     *
+     * 只有 `scaleOnNotes === 2` 时才有值，`renderNote` 用它做"裁剪"。
+     * 一条线的音符是连续渲染的，所以用字段传递是安全的。
+     */
+    private noteClipSpanX: [number, number] | null = null;
+
+    /**
+     * 本帧被视频附着的判定线
+     *
+     * 视频把这条线当"自己的贴图"用，所以这条线：不再画自己的文字/贴图/line.png，
+     * 也不会被"空线优化"跳过（见 precalculate）。
+     */
+    private attachedVideoLine: JudgeLine | null = null;
 
     /**
      * 临时给接下来的绘制指定 z（PZP 的 `zIndex` / `zIndexHitEffects`）。
