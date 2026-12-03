@@ -1439,64 +1439,57 @@ export class VideoElementSource implements VideoFrameSourceLike {
  *
  * @returns 探测失败一律返回 `false`（走 WebCodecs 快路径）
  */
-export async function probeTransparency(source: File | string): Promise<boolean> {
-    if (typeof document === "undefined") return false;
-    const video = document.createElement("video");
-    video.muted = true;
-    video.preload = "auto";
-    let objectUrl: string | null = null;
-    if (typeof source === "string") {
-        video.src = source;
-    } else {
-        objectUrl = URL.createObjectURL(source);
-        video.src = objectUrl;
+export async function probeTransparency(source: File | Blob | string): Promise<boolean> {
+    /*
+     * 只看**容器**，不读像素。
+     *
+     * 之前那版是把 `<video>` 画到画布上再 `getImageData`，在 Tauri 的 asset 协议下
+     * 会因为跨源把画布污染，`getImageData` 直接抛 `SecurityError`，于是永远判成
+     * "没有透明"（kum 的 siren.webm 就是这样被漏掉的）。
+     *
+     * WebM 的 alpha 由 Tracks 里的 `AlphaMode = 1` 声明（EBML id 0x53C0），
+     * 字节序列是 `53 C0 81 01`，就在文件头部 —— 读 1MB 扫一遍即可，也不会被污染。
+     */
+    const head = await readHead(source);
+    if (!head) {
+        return false;
     }
-    const cleanup = () => {
-        try { video.pause(); } catch { /* 忽略 */ }
-        video.removeAttribute("src");
-        try { video.load(); } catch { /* 忽略 */ }
-        if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
+    return webmDeclaresAlpha(head);
+}
+
+/** 读文件开头 1MB（字符串源用 Range 请求） */
+async function readHead(source: File | Blob | string): Promise<Uint8Array | null> {
     try {
-        await new Promise<void>((resolve, reject) => {
-            if (video.readyState >= 2) return resolve();
-            video.addEventListener("loadeddata", () => resolve(), { once: true });
-            video.addEventListener("error", () => reject(new Error("load")), { once: true });
-        });
-        const vw = video.videoWidth;
-        const vh = video.videoHeight;
-        if (!vw || !vh) return false;
-        const w = Math.min(320, vw);
-        const h = Math.max(1, Math.round(w * vh / vw));
-        const canvas = document.createElement("canvas");
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext("2d", { alpha: true, willReadFrequently: true });
-        if (!ctx) return false;
-        for (const fraction of [0.15, 0.5, 0.85]) {
-            const t = Math.min(Math.max(video.duration * fraction, 0), Math.max(0, video.duration - 1e-3));
-            await new Promise<void>(resolve => {
-                const done = () => {
-                    video.removeEventListener("seeked", done);
-                    resolve();
-                };
-                video.addEventListener("seeked", done);
-                video.currentTime = t;
-                setTimeout(done, 500);
-            });
-            ctx.clearRect(0, 0, w, h);
-            ctx.drawImage(video, 0, 0, w, h);
-            const data = ctx.getImageData(0, 0, w, h).data;
-            for (let i = 3; i < data.length; i += 4) {
-                if (data[i]! < 250) return true;
-            }
+        if (typeof source === "string") {
+            const response = await fetch(source, { headers: { Range: "bytes=0-1048575" } });
+            if (!response.ok) return null;
+            return new Uint8Array(await response.arrayBuffer());
         }
-        return false;
+        return new Uint8Array(await source.slice(0, 1 << 20).arrayBuffer());
     } catch {
-        return false;
-    } finally {
-        cleanup();
+        return null;
     }
+}
+
+/**
+ * WebM 容器里有没有声明 `AlphaMode = 1`
+ *
+ * EBML 元素 `AlphaMode`（0x53C0）长度为 1、值为 1 时，字节就是 `53 C0 81 01`。
+ * 同时检查 EBML 头（`1A 45 DF A3`），避免把别的格式误判成"WebM 但没有 alpha"。
+ */
+function webmDeclaresAlpha(head: Uint8Array): boolean {
+    const isEbml = head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3;
+    if (!isEbml) {
+        // mp4 / mov 这些容器带不了 alpha（H.264 没有透明通道）
+        return false;
+    }
+    const limit = Math.min(head.length - 3, 1 << 20);
+    for (let i = 0; i < limit; i++) {
+        if (head[i] === 0x53 && head[i + 1] === 0xc0 && head[i + 2] === 0x81 && head[i + 3] === 0x01) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
