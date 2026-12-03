@@ -1367,13 +1367,35 @@ export class VideoElementSource implements VideoFrameSourceLike {
         void video.play().catch(() => { });
     }
 
+    /** 上一帧请求的时间，用来判断谱面有没有在推进 */
+    private lastTarget = -1;
+    /** 上一次尝试 `play()` 的时刻，避免每帧都调 */
+    private lastPlayAttempt = 0;
+
     getFrame(time: number): VideoFrame | null {
         if (this.destroyed) return null;
         const video = this.video;
-        if (!video.videoWidth || !video.videoHeight) return null;
+        if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return null;
         const target = Math.min(Math.max(time, 0), Math.max(0, this.duration - 1e-3));
-        // 只在漂移过大时纠正，逐帧设置 currentTime 会把播放打断
-        if (Math.abs(video.currentTime - target) > this.drift) {
+        const advanced = target > this.lastTarget + 1e-4;
+        this.lastTarget = target;
+        /*
+         * 谱面在推进 → 让元素自己播（连续播放才平滑）；
+         * 谱面停着（暂停 / 拖动中）→ 把元素也暂停，靠 seek 定位，别让它自己跑掉。
+         */
+        if (advanced) {
+            if (video.paused && performance.now() - this.lastPlayAttempt > 500) {
+                this.lastPlayAttempt = performance.now();
+                void video.play().catch(() => { });
+            }
+        } else if (!video.paused) {
+            video.pause();
+        }
+        /*
+         * 只在漂移过大、且**当前没有在 seek** 时才纠正位置。
+         * seek 途中再设 currentTime 会把它打断重来，表现就是"隔几秒才闪一帧"。
+         */
+        if (!video.seeking && Math.abs(video.currentTime - target) > this.drift) {
             video.currentTime = target;
         }
         const w = video.videoWidth;
@@ -1393,7 +1415,9 @@ export class VideoElementSource implements VideoFrameSourceLike {
         ctx.drawImage(video, 0, 0, w, h);
         this.frame?.close();
         this.frame = new VideoFrame(this.canvas!, {
-            timestamp: Math.round(target * 1e6)
+            timestamp: Math.round(target * 1e6),
+            // 透明区域必须保留，否则会变成黑块
+            alpha: "keep"
         });
         return this.frame;
     }
