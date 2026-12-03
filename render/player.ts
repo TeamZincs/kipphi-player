@@ -1160,20 +1160,37 @@ export class Player extends EventTarget {
             }
             const origWidth = fr.displayWidth;
             const origHeight = fr.displayHeight;
+            /*
+             * 尺寸全部按**逻辑坐标**算（`baseMatrix` 把 1 单位画成
+             * `canvas.width / STANDARD_WIDTH` 像素），所以画布的逻辑高度是
+             * `height / ratio`，逻辑宽高比就是 `canvas.width / canvas.height`。
+             *
+             * 以前拿 `STANDARD_WIDTH`（逻辑）去除 `height`（像素），比例是错的 ——
+             * 画布不是 1350 宽时视频会整体偏大或偏小（siren 那个就是被算小了）。
+             */
+            const logicalHeight = height / this.ratio;
+            const canvasAspect = this.canvas.width / this.canvas.height;
             /** 视频在屏幕上的宽高（按 scale 模式算好，后面统一画） */
             let drawWidth = STANDARD_WIDTH;
-            let drawHeight = height;
+            let drawHeight = logicalHeight;
             switch (videoScale) {
                 case VideoScale.cropCenter: {
-                    const ratio = (origWidth / origHeight) > (STANDARD_WIDTH / height) ? (height / origHeight) : (STANDARD_WIDTH / origWidth);
+                    // cover：铺满画布，超出部分裁掉
+                    const ratio = (origWidth / origHeight) > canvasAspect
+                        ? (logicalHeight / origHeight)
+                        : (STANDARD_WIDTH / origWidth);
                     drawHeight = origHeight * ratio;
                     drawWidth = origWidth * ratio;
                     break;
                 }
                 case VideoScale.fit:
+                    // 拉伸：直接铺满
                     break;
                 case VideoScale.inside: {
-                    const ratio = (origWidth / origHeight) < (STANDARD_WIDTH / height) ? (height / origHeight) : (STANDARD_WIDTH / origWidth);
+                    // contain：完整放进画布
+                    const ratio = (origWidth / origHeight) < canvasAspect
+                        ? (logicalHeight / origHeight)
+                        : (STANDARD_WIDTH / origWidth);
                     drawHeight = origHeight * ratio;
                     drawWidth = origWidth * ratio;
                     break;
@@ -1181,14 +1198,27 @@ export class Player extends EventTarget {
             }
             if (attachedLine && attach) {
                 /*
-                 * PZP 用 mask 裁视频：scaleXMode 2 → 裁到"线的显示宽度"，
-                 * 3 → 裁到 宽度×scaleX；scaleYMode 2 → 高度×scaleY。
-                 * 我们没有 mask，用 drawImage 的源矩形把中间那块裁出来，效果等价
-                 * （只对轴对齐的情况成立，附着视频正好是轴对齐的）。
+                 * 三个 mode 的语义（PZP 文档 + 参考实现）：
+                 *
+                 * - `1` 缩放：视频按线的 scaleX/scaleY 一起缩放（**改变绘制尺寸**）
+                 * - `2` 裁剪：横向裁到线自身的显示宽度，纵向裁到「高度 × scaleY」
+                 * - `3`（仅 scaleXMode）裁剪：裁到「视频宽度 × 线 scaleX」
+                 *
+                 * 以前 0/1 都当"不处理"，于是 `scaleXMode: 1` 的视频永远是满屏大小
+                 *（kum 的 IA.mp4 就是这么画得过大的）。裁剪没有 mask，用 drawImage 的
+                 * 源矩形把中间那块裁出来，轴对齐时与原实现等价。
                  */
-                const lineScaleX = attach.scaleXMode === 0 ? 1 : attachedLine.scaleX;
-                const lineScaleY = attach.scaleYMode === 0 ? 1 : attachedLine.scaleY;
-                const lineWidth = BASE_LINE_LENGTH * lineScaleX * this.ratio;
+                const lineScaleX = attachedLine.scaleX;
+                const lineScaleY = attachedLine.scaleY;
+                // mode 1：缩放绘制尺寸
+                if (attach.scaleXMode === 1) {
+                    drawWidth *= lineScaleX;
+                    drawHeight *= attach.scaleYMode === 1 ? lineScaleY : 1;
+                } else if (attach.scaleYMode === 1) {
+                    drawHeight *= lineScaleY;
+                }
+                // 逻辑坐标：线的显示宽度就是 BASE_LINE_LENGTH × scaleX
+                const lineWidth = BASE_LINE_LENGTH * lineScaleX;
                 const limitWidth = attach.scaleXMode === 2 ? lineWidth
                     : attach.scaleXMode === 3 ? drawWidth * lineScaleX
                     : drawWidth;
