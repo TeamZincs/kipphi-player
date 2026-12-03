@@ -2589,6 +2589,13 @@ export class AnyGPUContext2D {
                 scratch.canvas.width = width;
                 scratch.canvas.height = height;
             }
+            /*
+             * 复用的中转画布**必须先清空**：视频帧的透明区域是靠 alpha 透出下一层的，
+             * `drawImage` 是 source-over，透明像素不会覆盖上一帧留在画布上的内容 ——
+             * 于是每帧上传的纹理里，"透明区"其实是上一帧的画面（看起来就是视频自己
+             * 没擦干净）。
+             */
+            scratch.ctx.clearRect(0, 0, width, height);
             scratch.ctx.drawImage(image, 0, 0, width, height);
             return scratch.canvas;
         }
