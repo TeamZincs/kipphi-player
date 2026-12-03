@@ -2380,6 +2380,16 @@ export class AnyGPUContext2D {
      * 注意它只作用于 `flush()` 的绘制，不影响状态机、也不影响图层记录。
      */
     debugZRange: [number, number] | null = null;
+    /**
+     * 调试用：关掉所有后处理着色器，`false` 表示正常
+     *
+     * 打开之后 `flush()` 直接走「没有特效」的快路径：不建离屏纹理、不跑 chain、
+     * 不外插图中的 blit，画面就是原始绘制。用来区分「效果不对是谱面数据的问题
+     * 还是着色器的问题」，也方便测绘制性能的基线。
+     *
+     * `setEffect()` 照常收区间树，只是不去执行 —— 所以可以随时开关，下一帧生效。
+     */
+    debugNoEffects = false;
     /** 后处理用的离屏纹理池：按需增长，用完归还，下一帧接着用 */
     private targetPool: unknown[] = [];
     /** 池子里当前已占用的数量（LIFO 归还） */
@@ -2794,9 +2804,9 @@ export class AnyGPUContext2D {
             this.backend.uploadInstances(sorted, total);
             this.sortedCount = total;
 
-            const root = this.effectRoot;
+            const root = this.debugNoEffects ? null : this.effectRoot;
             if (!root) {
-                // 快路径：没有特效，直接画到画布上
+                // 快路径：没有特效（或被 debugNoEffects 关掉了），直接画到画布上
                 batches = this.renderSegments(0, total, null);
             } else {
                 batches = this.renderWithEffects(total, root);
