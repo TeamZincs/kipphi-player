@@ -63,12 +63,24 @@ export interface VideoSourceOptions {
     /**
      * 透明视频怎么处理
      *
-     * - `element`（缺省）：`<video>` 直接播，立刻能看，倒放要逐帧 seek
-     * - `preprocess`：先抓帧编成「颜色 + 遮罩」，之后走 WebCodecs（可倒放、可精确 seek），
-     *   代价是首次要等一遍预处理
+     * - `auto`（缺省）：先 `<video>` 播（立刻可看），后台生成遮罩流，
+     *   好了之后在源对象内部无缝切换 —— 调用方什么都不用做
+     * - `element`：只用 `<video>`（不倒放优化，但零等待）
+     * - `preprocess`：等遮罩流准备好再返回（离线导出 / 录制用，别用在交互里）
      */
-    alphaMode?: "element" | "preprocess";
-    /** `alphaMode: "preprocess"` 的进度回调（0~1） */
+    alphaMode?: "auto" | "element" | "preprocess";
+    /**
+     * **预生成的遮罩视频**，后端用 ffmpeg `alphaextract` 从源里抽出 alpha 的灰度视频
+     *
+     * ```sh
+     * ffmpeg -i siren.webm -vf alphaextract -c:v libx264 -pix_fmt yuv420p siren.mask.mp4
+     * ```
+     *
+     * 给了就走「颜色转码 + 遮罩解码」的快路径，不需要再抓一遍帧；建议按源文件
+     * 的哈希缓存到磁盘上，第二次打开就是秒开。
+     */
+    mask?: Blob | File | string;
+    /** 抓帧预处理的进度回调（0~1），用预生成遮罩时不会触发 */
     alphaProgress?: (percent: number) => void;
     /** 每个方向最多保留多少帧 @default 12 */
     bufferSize?: number;
@@ -1518,24 +1530,51 @@ export async function createVideoSource(
      */
     if (await probeTransparency(source)) {
         /*
-         * 透明视频有两条路：
-         * - `element`（缺省）：直接 `<video>` 播，立刻能看，但倒放要逐帧 seek
-         * - `preprocess`：先用 `<video>` 抓一遍帧，编成「颜色 + 遮罩」两条流，
-         *   之后走 WebCodecs 回放 —— 有帧级 seek / 倒放，代价是首次要多等一会儿
+         * 透明视频只有 `<video>` 能解出 alpha；而 `<video>` 的 seek / 倒放很差。
+         * 所以先立刻可看（`<video>`），再在后台换成「颜色 + 遮罩」的 WebCodecs 源。
+         *
+         * 遮罩有两个来源：
+         * - `options.mask`：后端 ffmpeg 预生成并缓存的灰度视频（首选，秒开）
+         * - 没给：自己抓一遍帧生成（耗时约等于视频时长）
          */
-        if (options.alphaMode === "preprocess") {
-            console.info(`[video] ${name} 带透明通道，开始预处理（抓帧 + 双流编码）…`);
-            const masked = await MaskedVideoSource.from(source, {
-                onProgress: options.alphaProgress
-            });
+        console.info(`[video] ${name} 带透明通道，先用 <video> 解码（可正常显示 alpha）`);
+        const element = await VideoElementSource.from(source, { drift: options.videoDrift });
+        const mode = options.alphaMode ?? "auto";
+
+        const build = async () => {
+            if (options.mask) {
+                console.info(`[video] ${name} 使用预生成的遮罩视频`);
+                return MaskedVideoSource.fromMask(source, options.mask, options);
+            }
+            console.info(`[video] ${name} 没有预生成遮罩，开始抓帧预处理…`);
+            return MaskedVideoSource.fromCapture(source, { onProgress: options.alphaProgress });
+        };
+
+        if (mode === "element") {
+            return element;
+        }
+        if (mode === "preprocess") {
+            const masked = await build();
             if (masked) {
                 console.info(`[video] ${name} 预处理完成，走 WebCodecs + 遮罩合成`);
+                element.destroy?.();
                 return masked;
             }
-            console.warn(`[video] ${name} 预处理失败，退回 <video> 直接播放`);
+            console.warn(`[video] ${name} 预处理失败，继续用 <video> 直接播放`);
+            return element;
         }
-        console.info(`[video] ${name} 带透明通道，使用 <video> 解码（可正常显示 alpha，倒放会退化为逐帧 seek）`);
-        return VideoElementSource.from(source, { drift: options.videoDrift });
+
+        // `auto`：先给调用方一个能用的源，遮罩流好了再在内部无缝切过去
+        const upgradable = new UpgradableVideoSource(element);
+        void build()
+            .then(masked => {
+                if (masked) {
+                    console.info(`[video] ${name} 遮罩流就绪，切换到 WebCodecs 合成`);
+                    upgradable.upgrade(masked);
+                }
+            })
+            .catch(error => console.warn(`[video] ${name} 遮罩流生成失败，继续用 <video>`, error));
+        return upgradable;
     }
     return VideoRenderingSource.from(source, options);
 }
@@ -1770,54 +1809,247 @@ export async function captureTransparentVideo(
  *
  * @since 3.0.0
  */
-export class MaskedVideoSource implements VideoFrameSourceLike {
+/**
+ * 把「已编好的 chunk 序列」包成一个视频源
+ *
+ * 抓帧生成的双流只在内存里，没有容器文件，所以不能交给 {@linkcode VideoRenderingSource}
+ * 去 demux；这里直接把它当成一条可随机访问的帧流。
+ */
+class ChunkVideoSource implements VideoFrameSourceLike {
     readonly duration: number;
-    private readonly color: DirStream;
-    private readonly mask: DirStream;
-    private readonly fps: number;
-    private readonly total: number;
-    private canvas: HTMLCanvasElement | null = null;
-    private context: CanvasRenderingContext2D | null = null;
-    private frame: VideoFrame | null = null;
+    private readonly stream: DirStream;
 
-    constructor(captured: CapturedVideo, window = 12) {
-        this.duration = captured.duration;
-        this.fps = captured.fps;
-        this.total = captured.total;
-        const onError = (error: Error) => console.warn("[video] 遮罩流解码失败", error);
-        this.color = new DirStream(false, captured.colorChunks, captured.total, 10,
-            captured.fps, window, captured.colorConfig, onError);
-        this.mask = new DirStream(false, captured.maskChunks, captured.total, 10,
-            captured.fps, window, captured.maskConfig, onError);
-    }
-
-    static async from(source: File | string, options: {
-        onProgress?: (percent: number) => void;
-    } = {}) {
-        const captured = await captureTransparentVideo(source, options);
-        if (!captured) return null;
-        return new MaskedVideoSource(captured);
+    constructor(
+        chunks: EncodedVideoChunk[],
+        config: VideoDecoderConfig,
+        private readonly total: number,
+        private readonly fps: number,
+        duration: number,
+        window = 12,
+    ) {
+        this.duration = duration;
+        this.stream = new DirStream(false, chunks, total, 10, fps, window, config,
+            error => console.warn("[video] 颜色流解码失败", error));
     }
 
     getFrame(time: number): VideoFrame | null {
         const orig = Math.min(Math.max(Math.round(time * this.fps), 0), Math.max(0, this.total - 1));
-        if (this.color.needsReset(orig)) this.color.resetTo(orig);
-        if (this.mask.needsReset(orig)) this.mask.resetTo(orig);
-        this.color.ensure(orig);
-        this.mask.ensure(orig);
-        const color = this.color.take(orig);
-        if (!color) return null;
-        const mask = this.mask.take(orig);
-        return mask ? this.compose(color, mask) : color;
+        if (this.stream.needsReset(orig)) this.stream.resetTo(orig);
+        this.stream.ensure(orig);
+        return this.stream.take(orig);
     }
 
-    /** 解码是同步喂入的，prepare 只要把帧喂进去 */
     async prepare(time: number) {
         this.getFrame(time);
     }
 
     destroy() {
-        this.color.close();
+        this.stream.close();
+    }
+}
+
+/**
+ * 读一个**预生成的遮罩视频**（灰度，亮度 = alpha）
+ *
+ * 后端可以用 `ffmpeg -vf alphaextract` 从透明视频里抽出 alpha 存成普通 mp4，
+ * 播放器这边 demux 成 chunk 流直接喂解码器 —— 不需要再把源播一遍去抓帧。
+ */
+async function loadMaskVideo(mask: Blob | File | string): Promise<{
+    chunks: EncodedVideoChunk[];
+    config: VideoDecoderConfig;
+    fps: number;
+    total: number;
+} | null> {
+    const demuxer = new WebDemuxer({
+        wasmFilePath: wasmPath === undefined ? undefined : absoluteWasmPath(wasmPath)
+    });
+    // WebDemuxer.load 只认 File / URL，Blob 先包一层
+    const input: File | string = typeof mask === "string" || mask instanceof File
+        ? mask
+        : new File([mask], "mask.mp4", { type: mask.type || "video/mp4" });
+    try {
+        await demuxer.load(input);
+        const info = await demuxer.getMediaInfo();
+        const config = await demuxer.getDecoderConfig("video") as VideoDecoderConfig;
+        const stream = await demuxer.getMediaStream("video");
+        const [num, den] = String(stream.avg_frame_rate || stream.r_frame_rate || "").split("/").map(Number);
+        const fps = (num && den) ? num / den : 60;
+        const chunks: EncodedVideoChunk[] = [];
+        const reader = demuxer.read("video", 0, info.duration || undefined).getReader();
+        for (; ;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value as EncodedVideoChunk);
+        }
+        if (!chunks.length) {
+            console.warn("[video] 遮罩视频里没有可用的视频帧");
+            return null;
+        }
+        return { chunks, config, fps, total: chunks.length };
+    } catch (error) {
+        console.warn("[video] 遮罩视频读取失败", error);
+        return null;
+    } finally {
+        try { demuxer.destroy(); } catch { /* 忽略 */ }
+    }
+}
+
+/**
+ * 「先能看，再变好」的透明视频源
+ *
+ * 透明视频只有 `<video>` 能解出 alpha，但 `<video>` 的 seek / 倒放很差；
+ * WebCodecs + 遮罩那条路又快又准，却要先花一遍时间预处理。
+ *
+ * 这个类把两件事合在一起：创建时立刻用 `<video>` 播，后台默默生成遮罩流，
+ * 好了之后在**下一帧**无缝换过去 —— 调用方拿到的是一个稳定的源对象，
+ * 不需要监听回调、也不需要自己替换引用。
+ *
+ * ```ts
+ * const video = await createVideoSource(file);      // 已经是这个类
+ * video.stage;                                      // "element" → "masked"
+ * ```
+ *
+ * @since 3.0.0
+ */
+export class UpgradableVideoSource implements VideoFrameSourceLike {
+    /** 当前阶段：`element` = `<video>` 直出（有 alpha，倒放慢），`masked` = 遮罩合成（快、可倒放） */
+    stage: "element" | "masked" = "element";
+    private active: VideoFrameSourceLike;
+    private pending: VideoFrameSourceLike | null = null;
+    private disposed = false;
+
+    constructor(initial: VideoFrameSourceLike) {
+        this.active = initial;
+    }
+
+    get duration() {
+        return this.active.duration;
+    }
+
+    getFrame(time: number): VideoFrame | null {
+        this.swapIfReady();
+        return this.active.getFrame(time);
+    }
+
+    async prepare(time: number) {
+        this.swapIfReady();
+        await this.active.prepare?.(time);
+    }
+
+    destroy() {
+        this.disposed = true;
+        this.active.destroy?.();
+        this.pending?.destroy?.();
+        this.pending = null;
+    }
+
+    /**
+     * 换到准备好的实现（内部用）
+     *
+     * 不在调用当时就换，而是等下一次 `getFrame` —— 上一帧可能已经被播放器
+     * 拿去画了，立刻销毁旧源会撞上"帧正在被使用"。
+     */
+    upgrade(next: VideoFrameSourceLike) {
+        if (this.disposed) {
+            next.destroy?.();
+            return;
+        }
+        this.pending = next;
+    }
+
+    private swapIfReady() {
+        const next = this.pending;
+        if (!next) return;
+        this.pending = null;
+        const previous = this.active;
+        this.active = next;
+        this.stage = "masked";
+        previous.destroy?.();
+    }
+}
+
+export class MaskedVideoSource implements VideoFrameSourceLike {
+    readonly duration: number;
+    private canvas: HTMLCanvasElement | null = null;
+    private context: CanvasRenderingContext2D | null = null;
+    private frame: VideoFrame | null = null;
+
+    /**
+     * @param color 颜色流（可以来自抓帧编码，也可以是普通的 WebCodecs 视频源）
+     * @param mask 遮罩流的解码器（亮度 = alpha）
+     * @param maskFps 遮罩流的帧率，用来把时间换算成帧号
+     * @param maskTotal 遮罩流的帧数
+     */
+    constructor(
+        private readonly color: VideoFrameSourceLike,
+        private readonly mask: DirStream,
+        private readonly maskFps: number,
+        private readonly maskTotal: number,
+    ) {
+        this.duration = color.duration;
+    }
+
+    /**
+     * 抓帧生成遮罩：`<video>` 播一遍，颜色与 alpha 各编一条流
+     *
+     * 耗时约等于视频时长，适合**没有预生成遮罩**的时候兜底。
+     */
+    static async fromCapture(source: File | string, options: {
+        onProgress?: (percent: number) => void;
+    } = {}) {
+        const captured = await captureTransparentVideo(source, options);
+        if (!captured) return null;
+        const onError = (error: Error) => console.warn("[video] 颜色流解码失败", error);
+        const color = new ChunkVideoSource(
+            captured.colorChunks, captured.colorConfig, captured.total, captured.fps, captured.duration,
+        );
+        const mask = new DirStream(false, captured.maskChunks, captured.total, 10,
+            captured.fps, 12, captured.maskConfig, onError);
+        return new MaskedVideoSource(color, mask, captured.fps, captured.total);
+    }
+
+    /**
+     * 用**预生成的遮罩**（后端 ffmpeg `alphaextract` 出来的灰度视频）
+     *
+     * 好处是不用再把源播一遍去抓帧：颜色走普通 WebCodecs 转码（硬件编码，
+     * 比抓帧快一个数量级），遮罩视频直接 demux 成 chunk 流。KPA 可以把这个
+     * 遮罩文件缓存到磁盘，第二次打开就是秒开。
+     */
+    static async fromMask(
+        source: File | string,
+        mask: Blob | File | string,
+        options: VideoSourceOptions = {},
+    ) {
+        const color = await VideoRenderingSource.from(source, options);
+        const loaded = await loadMaskVideo(mask);
+        if (!loaded) {
+            color.destroy?.();
+            return null;
+        }
+        const onError = (error: Error) => console.warn("[video] 遮罩流解码失败", error);
+        const stream = new DirStream(false, loaded.chunks, loaded.total, 10,
+            loaded.fps, 12, loaded.config, onError);
+        return new MaskedVideoSource(color, stream, loaded.fps, loaded.total);
+    }
+
+    getFrame(time: number): VideoFrame | null {
+        const color = this.color.getFrame(time);
+        if (!color) return null;
+        const orig = Math.min(Math.max(Math.round(time * this.maskFps), 0), Math.max(0, this.maskTotal - 1));
+        if (this.mask.needsReset(orig)) this.mask.resetTo(orig);
+        this.mask.ensure(orig);
+        const mask = this.mask.take(orig);
+        return mask ? this.compose(color, mask) : color;
+    }
+
+    /** 颜色流要先把帧喂进去，遮罩同步喂一份 */
+    async prepare(time: number) {
+        await this.color.prepare?.(time);
+        this.getFrame(time);
+    }
+
+    destroy() {
+        this.color.destroy?.();
         this.mask.close();
         try { this.frame?.close(); } catch { /* 忽略 */ }
         this.frame = null;
