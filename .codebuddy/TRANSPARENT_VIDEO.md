@@ -184,13 +184,32 @@ interface VideoFrameSourceLike {
 
 ---
 
-## 7. 检测规则（为什么有的视频不走这条路）
+## 7. 单独判断「这个视频有没有透明通道」
 
-`probeTransparency(source)` 只读文件头 1MB：
+导入素材 / 决定要不要让后端生成遮罩时，可以**只问这一个问题**，不用建视频源、不用解码：
 
-- 容器是 EBML（WebM/MKV）且存在 `AlphaMode = 1`（字节 `53 C0 81 01`）→ **判定透明**；
-- 其它容器（mp4/mov…）→ 直接判定不透明（H.264 装不下 alpha）。
+```ts
+import { probeTransparency } from "./video";
 
-所以 `siren.webm` 这类走透明路径，普通 `xxx.mp4` 仍然走原来的 WebCodecs 快路径，行为完全不变。
+const hasAlpha = await probeTransparency(file);   // File | Blob | string(URL)
+```
 
-> 注意：KPA 如果把视频都包成 `new File([...], "file.mp4")`，文件名不影响判断（我们不看扩展名，只看文件头）。
+- 返回 `Promise<boolean>`：`true` = 带 alpha，`false` = 不带（或读不出来，见下）；
+- **开销极小**：只读文件头 1MB（`File`/`Blob` 走 `slice`，URL 走一次 `Range` 请求），不解码、不建解码器；
+- 判断规则：
+  - 容器是 EBML（WebM/MKV）**且**存在 `AlphaMode = 1`（字节 `53 C0 81 01`）→ `true`；
+  - 其它容器（mp4/mov…）→ `false`（H.264 这类根本装不下 alpha）；
+- **不看文件名、不看扩展名**：KPA 如果把视频都包成 `new File([...], "file.mp4")`，结论依然正确；
+- 读失败（文件损坏、Range 不被支持）一律返回 `false`，不会抛异常 —— 最坏情况只是按普通视频处理。
+
+典型用法（让后端只对真正需要的素材生成遮罩）：
+
+```ts
+if (await probeTransparency(sourceFile)) {
+    const mask = await ensureMaskCache(sourceFile);   // 后端 ffmpeg alphaextract，带上缓存
+    return createVideoSource(sourceFile, { mask });
+}
+return createVideoSource(sourceFile);                 // 普通视频，走 WebCodecs 快路径
+```
+
+> `createVideoSource()` 内部也是用同一个函数做分流，所以上面的判断和播放器的选择**一定一致**，不会出现「你判成透明、播放器却走了普通路径」。`siren.webm` 这类走透明路径，普通 `xxx.mp4` 仍然走原来的 WebCodecs 快路径，行为完全不变。

@@ -1848,6 +1848,16 @@ class ChunkVideoSource implements VideoFrameSourceLike {
     }
 }
 
+
+/** `Blob` 不是 `File` 时包一层，web-demuxer 只认 `File` / URL */
+function toFileInput(source: Blob | File | string, name = "video.mp4"): File | string {
+    if (typeof source === "string" || source instanceof File) {
+        return source;
+    }
+    return new File([source], name, { type: source.type || "video/mp4" });
+}
+
+
 /**
  * 读一个**预生成的遮罩视频**（灰度，亮度 = alpha）
  *
@@ -1864,11 +1874,8 @@ async function loadMaskVideo(mask: Blob | File | string): Promise<{
         wasmFilePath: wasmPath === undefined ? undefined : absoluteWasmPath(wasmPath)
     });
     // WebDemuxer.load 只认 File / URL，Blob 先包一层
-    const input: File | string = typeof mask === "string" || mask instanceof File
-        ? mask
-        : new File([mask], "mask.mp4", { type: mask.type || "video/mp4" });
     try {
-        await demuxer.load(input);
+        await demuxer.load(toFileInput(mask, "mask.mp4"));
         const info = await demuxer.getMediaInfo();
         const config = await demuxer.getDecoderConfig("video") as VideoDecoderConfig;
         const stream = await demuxer.getMediaStream("video");
