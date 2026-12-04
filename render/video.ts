@@ -2027,7 +2027,19 @@ export class MaskedVideoSource implements VideoFrameSourceLike {
         mask: Blob | File | string,
         options: VideoSourceOptions = {},
     ) {
-        const color = await VideoRenderingSource.from(source, options);
+        /*
+         * 合成要靠 `ctx.filter = url(#lumaToAlpha)` 把遮罩的亮度还原成 alpha，
+         * 而那两个 SVG 滤镜是在 `ensureAlphaFilters()` 里挂到文档上的。
+         * 只有抓帧那条路调过它 —— 走预生成遮罩时如果不补这一步，`filter` 指向
+         * 一个不存在的 id，浏览器会**静默忽略**它（等于 filter: none），
+         * `destination-in` 就退化成"用不透明遮罩乘一遍"，画面全程不透明。
+         */
+        if (!ensureAlphaFilters()) {
+            console.warn("[video] 环境不支持 canvas 滤镜，无法用遮罩还原透明通道");
+            return null;
+        }
+        // 颜色流本来就不需要 alpha（透明度由遮罩提供），别再去试 VP8-alpha 编码
+        const color = await VideoRenderingSource.from(source, { ...options, alpha: false });
         const loaded = await loadMaskVideo(mask);
         if (!loaded) {
             color.destroy?.();
@@ -2036,6 +2048,8 @@ export class MaskedVideoSource implements VideoFrameSourceLike {
         const onError = (error: Error) => console.warn("[video] 遮罩流解码失败", error);
         const stream = new DirStream(false, loaded.chunks, loaded.total, 10,
             loaded.fps, 12, loaded.config, onError);
+        console.info(`[video] 遮罩流：${loaded.total} 帧 @ ${loaded.fps.toFixed(2)}fps，`
+            + `${loaded.config.codec}`);
         return new MaskedVideoSource(color, stream, loaded.fps, loaded.total);
     }
 
@@ -2064,6 +2078,13 @@ export class MaskedVideoSource implements VideoFrameSourceLike {
 
     /** 颜色帧 + 遮罩帧 → 带 alpha 的合成帧 */
     private compose(color: VideoFrame, mask: VideoFrame): VideoFrame {
+        /*
+         * 兜底：滤镜必须真实存在，否则 `filter` 会被静默忽略、`destination-in`
+         * 变成"不透明遮罩乘一遍"，结果是完全不透明（而且没有任何报错）。
+         */
+        if (!ensureAlphaFilters()) {
+            return color;
+        }
         const w = color.displayWidth;
         const h = color.displayHeight;
         if (!this.canvas || this.canvas.width !== w || this.canvas.height !== h) {
