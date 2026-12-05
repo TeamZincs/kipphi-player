@@ -1711,6 +1711,38 @@ function insertEffectRange(root: EffectRange, range: EffectRange): boolean {
     return true;
 }
 
+/** 颜色类 uniform 的名字特征（与 PZP 的 `correctRange` 保持一致） */
+const COLOR_UNIFORM_NAME = /color|tint|rgb|rgba/i;
+
+/**
+ * 把「写成 0~255 的颜色 uniform」归一化到 0~1
+ *
+ * 谱师习惯按绘图软件的经验把颜色写 0~255（`fogColor = [219, 218, 191, 255]`），
+ * 而着色器里是直接 `mix(fogColor, color, factor)` —— 219 这种值混出来的结果远大于
+ * 1，写进 `gl_FragColor` 会被 clamp 成 **纯白**。
+ *
+ * PZP 在 `ShaderPipeline.correctRange()` 里做了同样的事：名字含 `color` / `tint` /
+ * `rgb` / `rgba`、且前三个分量有任何一个 > 1 的数组，整体除以 255。我们照做，
+ * 保证同一张谱在两个播放器里表现一致。
+ *
+ * 只处理 vec3 / vec4（`length >= 3`），标量和二元向量不动。
+ */
+function normalizeColorUniforms<T extends object>(uniforms: T): T {
+    const table = uniforms as Record<string, unknown>;
+    for (const [name, value] of Object.entries(table)) {
+        if (!COLOR_UNIFORM_NAME.test(name) || !Array.isArray(value) || value.length < 3) {
+            continue;
+        }
+        const numbers = value as number[];
+        const oversize = numbers.slice(0, 3).some(each => typeof each === "number" && each > 1);
+        if (!oversize) {
+            continue;
+        }
+        table[name] = numbers.map(each => (typeof each === "number" ? each / 255 : each));
+    }
+    return uniforms;
+}
+
 /** `blur` 展开成水平 + 垂直两趟（我们的特效链天然支持） */
 const EFFECT_CHAINS: Record<string, (uniforms: EffectUniforms) => EffectRequest[]> = {
     // radius 缺省值写在这两个着色器自己的 `// %0.01%` 里
@@ -4264,7 +4296,10 @@ export class Player extends EventTarget {
 
         for (const effect of effects) {
             // 谱面自己写了 progress 就以谱面为准（spread 在后面覆盖），没写才用按区间算的
-            const uniforms = { progress: effectProgress(effect, beats), ...effect.evalVars(beats) };
+            const uniforms = normalizeColorUniforms({
+                progress: effectProgress(effect, beats),
+                ...effect.evalVars(beats)
+            });
             const chain = EFFECT_CHAINS[effect.value]?.(uniforms) ?? [{ shader: effect.value, uniforms }];
             for (const request of chain) {
                 if (!gpu.getShader(request.shader) && !missing.includes(request.shader)) missing.push(request.shader);
