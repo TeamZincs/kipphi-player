@@ -36,8 +36,15 @@ jobs:
         with:
           bun-version: latest
 
+      # condcomp 是本地 link 的开发依赖（仓库里没有这个目录），CI 用不到它，
+      # 所以只装运行时依赖，避免 link 失败
       - name: 安装播放器依赖
-        run: bun install
+        run: bun install --production
+
+      # npm 上的 kipphi 不一定跟得上主分支，demo 直接吃 GitHub 主分支源码。
+      # --no-save：只在本次 CI 覆盖，不改动仓库里的 package.json / bun.lock
+      - name: 覆盖 kipphi 为 GitHub 主分支
+        run: bun add kipphi@github:TeamZincs/kipphi --no-save --production
 
       # demo 里 import 的是 ".."，直接吃 TS 源码（根 package.json 的 main 指向 index.ts）——
       # 播放器本体不再打包，转译交给 vite，这一步不用了
