@@ -43,8 +43,9 @@ jobs:
 
       # npm 上的 kipphi 不一定跟得上主分支，demo 直接吃 GitHub 主分支源码。
       # --no-save：只在本次 CI 覆盖，不改动仓库里的 package.json / bun.lock
+      # --no-frozen-lockfile：CI 下 bun 默认冻结 lockfile，改依赖时必须放开
       - name: 覆盖 kipphi 为 GitHub 主分支
-        run: bun add kipphi@github:TeamZincs/kipphi --no-save --production
+        run: bun add kipphi@github:TeamZincs/kipphi --no-save --production --no-frozen-lockfile
 
       # demo 里 import 的是 ".."，直接吃 TS 源码（根 package.json 的 main 指向 index.ts）——
       # 播放器本体不再打包，转译交给 vite，这一步不用了
