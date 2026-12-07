@@ -2066,6 +2066,17 @@ export class Player extends EventTarget {
     showsLineID = false;
     showsRenderingBaseline = false;
     showsLineCurve = false;
+    /**
+     * 右下角显示每个**活跃背景视频**的真实帧率（默认关）。
+     *
+     * 统计的是「这一秒里实际画出了多少个不同时间戳的 VideoFrame」，不是
+     * `requestAnimationFrame` 的次数 —— 解码器复用同一帧时不会虚高。
+     *
+     * ```ts
+     * player.showsVideoStats = true;
+     * ```
+     */
+    showsVideoStats = false;
     curveFPS = 15;
     curveMinDuration = 4;
     /** In Seconds */
@@ -2159,6 +2170,18 @@ export class Player extends EventTarget {
     
     textureMapping: Map<string, ImageBitmap> = new Map();
     videoMapping: Map<string, VideoFrameSource> = new Map();
+
+    /** 本帧正在播的背景视频路径（`drawStats` 用） */
+    private activeVideos: string[] = [];
+    /**
+     * 每个背景视频最近 1 秒**实际画出**的帧时间戳。
+     *
+     * 只记时间戳，不持有 `VideoFrame` —— 否则会把解码器的输出纹理池占住。
+     */
+    private readonly videoFrameLog = new Map<
+        string,
+        { timestamp: number; at: number }[]
+    >();
 
     /* ---------------------------- 资源加载 ---------------------------- */
 
@@ -2539,6 +2562,50 @@ export class Player extends EventTarget {
     }
 
     /**
+     * 记录一帧**实际画出来**的视频帧。
+     *
+     * 同一个 `timestamp` 连续出现说明解码器还没吐新帧、渲染复用了旧帧，
+     * 这时不计入帧率 —— 否则 rAF 60Hz 会把 30fps 的源显示成 60fps。
+     */
+    private trackVideoFrame(name: string, frame: { timestamp: number }): void {
+        const now = performance.now();
+        let log = this.videoFrameLog.get(name);
+
+        if (!log) {
+            log = [];
+            this.videoFrameLog.set(name, log);
+        }
+
+        const last = log[log.length - 1];
+
+        if (!last || last.timestamp !== frame.timestamp) {
+            log.push({ timestamp: frame.timestamp, at: now });
+        }
+
+        this.pruneVideoFrames(log, now);
+    }
+
+    /** 最近 1 秒画出的不同视频帧数 ≈ 该视频的真实帧率 */
+    private videoFps(name: string): number {
+        const log = this.videoFrameLog.get(name);
+
+        if (!log) return 0;
+
+        const now = performance.now();
+
+        this.pruneVideoFrames(log, now);
+
+        return log.length;
+    }
+
+    private pruneVideoFrames(
+        log: { timestamp: number; at: number }[],
+        now: number,
+    ): void {
+        while (log.length > 0 && now - log[0]!.at > 1000) log.shift();
+    }
+
+    /**
      * 等背景视频把 `time` 那一帧解出来
      *
      * 解码是异步的，而 {@linkcode render} 是同步的：不等的话那一帧只能拿到
@@ -2676,6 +2743,33 @@ export class Player extends EventTarget {
                 canvas.width / 2,
                 canvas.height - 8
             );
+        }
+
+        /*
+         * 右下角：每个活跃背景视频的真实帧率。
+         *
+         * 用 `activeVideos`（本帧 render 里填的）而不是 `videoMapping` ——
+         * 后者包含已加载但当前没在播的视频，显示出来只会误导。
+         */
+        if (this.showsVideoStats) {
+            const names = [...new Set(this.activeVideos)];
+
+            hud.setTransform(identity);
+            hud.translate(0, bottomShift);
+            hud.textAlign = "right";
+            hud.textBaseline = "bottom";
+
+            for (let i = 0; i < names.length; i++) {
+                const name = names[i]!;
+                // Windows 路径可能用反斜杠，统一按两种分隔符取文件名
+                const label = name.split(/[\\/]/).pop() ?? name;
+
+                hud.fillText(
+                    `${label}: ${this.videoFps(name)} fps`,
+                    canvas.width - 36,
+                    canvas.height - 8 - i * 20,
+                );
+            }
         }
         hud.restore();
     }
@@ -2914,6 +3008,7 @@ export class Player extends EventTarget {
 
 // #begin(default,simulator)
         this.map = new Map();
+        this.activeVideos = [];
         const start = performance.now();
         this.renderedTextures = 0;
 // #end
@@ -3013,10 +3108,16 @@ export class Player extends EventTarget {
             if (videoEle.duration > 0 && videoTime >= videoEle.duration) {
                 continue;
             }
+            /*
+             * 先进活跃列表再取帧：取不到帧时帧率应该显示 0，而不是整个视频
+             * 从右下角消失 —— 那会把「解码停了」看成「视频没在播」。
+             */
+            this.activeVideos.push(name);
             const fr = videoEle.getFrame(videoTime);
             if (!fr) {
                 continue;
             }
+            this.trackVideoFrame(name, fr);
             const videoScale = bgVideo.scale;
             // alpha/dim 是**视频局部时间**的序列
             const dim = bgVideo.evalDim(renderingBeats);
