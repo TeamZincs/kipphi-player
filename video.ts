@@ -251,8 +251,19 @@ class DirStream {
         // 就没有缓冲可写，会把队列堵死（实测：攥 9 帧时收 23 块只吐出 6 帧，
         // 之后队列一直卡在 9）。
         //
-        // 直通模式更是只需要「当前这一帧」，直接压到 3。
-        this.retain = bySequence ? 3 : Math.max(4, this.lookahead + 3);
+        /*
+         * 直通模式只需要「当前这一帧」，直接压到 3。
+         *
+         * 回放模式**不能等于 window**：`ensure()` 在 `decodeQueueSize >= window`
+         * 时就停手，而链表如果把 `window` 张输出纹理全攥着，解码器就没有空闲
+         * 纹理可写 —— 队列里的块永远出不来，`state` 还是 configured。
+         *
+         * 实测 `window = 6` 时，`retain = 6` 会卡在 `count=6 / queue=6`；
+         * 留两帧余量即可。上限 4 是经验值（够 take 取到当前帧 + 前后一点）。
+         */
+        this.retain = bySequence
+            ? 3
+            : Math.max(3, Math.min(4, this.window - 2));
         this.decoder = this.createDecoder();
         this.decoder.configure(config);
     }
@@ -1284,10 +1295,21 @@ export class VideoRenderingSource {
         }
         // 1. 收获当前链表里、新方向紧邻的那几帧
         const seeds = current.harvest(dir, pivotOrig);
-        // 2. 旧方向剩下的全释放，停掉它的补帧
-        current.dropAll();
-        current.resetTo(current.toPos(pivotOrig));
-        current.pendingReset = false; // 它已经空了，下次用要重新定位
+
+        /*
+         * 2. **直接关掉旧方向的解码器**，而不是留着复用。
+         *
+         * 硬件 H.264 解码会话有上限（常见 3 个）。两个视频各走过一次倒放后，
+         * forward + backward 就是 4 个会话，超出的那个会被静默丢弃 ——
+         * `state` 还是 `configured`、队列也可能非空，但永远不再吐帧。
+         *
+         * chunk 都还在（`forwardChunks` / `backwardChunks`），需要时
+         * `ensureForward()` / `ensureBackward()` 会重新建。
+         */
+        if (current === this.forward) this.forward = null;
+        if (current === this.backward) this.backward = null;
+        current.close();
+
         // 3. 新方向：拿这批帧做种子，从 pivot 所在 GOP 重新开始解
         next.adopt(seeds, pivotOrig);
         this.current = next;
