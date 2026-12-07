@@ -569,6 +569,14 @@ export class VideoRenderingSource {
     current: DirStream | null = null;
     direction = 1;
     private lastOrig = -1;
+    /**
+     * 朝当前方向**相反**方向累积的位移（帧）。
+     *
+     * 时间轴抖动一帧就让 `orig` 比上一帧小，原逻辑会立刻切到反向、关掉解码器
+     * 再从关键帧重解。`switchDirection()` 现在要重建解码器，这种抖动会把帧率
+     * 拖死。累计超过 2 帧（约 33ms @60fps）才认定真的在往回走。
+     */
+    private drift = 0;
     error: Error | null = null;
     destroyed = false;
 
@@ -1151,8 +1159,20 @@ export class VideoRenderingSource {
 
         const orig = clamp(this.indexAt(time), 0, Math.max(0, this.total - 1));
         if (this.lastOrig >= 0 && orig !== this.lastOrig) {
-            const dir = orig > this.lastOrig ? 1 : -1;
-            if (dir !== this.direction) this.switchDirection(dir, this.lastOrig);
+            const delta = orig - this.lastOrig;
+
+            if (Math.sign(delta) === this.direction) {
+                // 顺着当前方向走，之前的反向漂移作废
+                this.drift = 0;
+            } else {
+                this.drift += delta;
+
+                // 超过 2 帧才切；一帧级的抖动直接忽略
+                if (this.drift < -2 || this.drift > 2) {
+                    this.switchDirection(delta > 0 ? 1 : -1, this.lastOrig);
+                    this.drift = 0;
+                }
+            }
         }
         this.lastOrig = orig;
 
