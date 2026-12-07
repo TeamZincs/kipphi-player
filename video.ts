@@ -193,7 +193,7 @@ function ensureAlphaFilters(): boolean {
  */
 class DirStream {
     /** 卡住时会整个换掉，所以不是 readonly */
-    readonly decoder: VideoDecoder;
+    decoder: VideoDecoder;
     /** 重新定位过几次（排查用；每次 reset 都会让解码器丢弃在途的帧） */
     resets = 0;
     /** 解码器交过来的帧数 / 我们关掉的帧数（排查泄漏用，两者应该基本相等） */
@@ -253,11 +253,20 @@ class DirStream {
         //
         // 直通模式更是只需要「当前这一帧」，直接压到 3。
         this.retain = bySequence ? 3 : Math.max(4, this.lookahead + 3);
-        this.decoder = new VideoDecoder({
+        this.decoder = this.createDecoder();
+        this.decoder.configure(config);
+    }
+
+    /**
+     * 新建一个解码器。
+     *
+     * 重建时也要用同一套 output / error 回调，所以抽出来。
+     */
+    private createDecoder(): VideoDecoder {
+        return new VideoDecoder({
             output: frame => this.receive(frame),
             error: e => this.onError(e instanceof Error ? e : new Error(String(e)))
         });
-        this.decoder.configure(config);
     }
 
     /** 流内下标 → 原始帧号 */
@@ -359,7 +368,28 @@ class DirStream {
             if (this.chunks[i]!.type === "key") { start = i; break; }
         }
         this.resets++;
-        if (this.decoder.state !== "closed") this.decoder.reset();
+        /*
+         * **不要用 `reset()`。**
+         *
+         * `reset()` 会丢弃所有在途输出，而 Chromium 在这条路径上会把丢弃的
+         * `VideoFrame` 当垃圾回收，不调用 `close()`：
+         *
+         *   A VideoFrame was garbage collected without being closed.
+         *
+         * 每 reset 一次就漏一两帧。解码器的输出纹理池被这些"已 GC 未 close"
+         * 的帧占着，池子见底后 `state` 还是 `configured`、队列也可能非空，
+         * 但再也不会吐帧 —— 表现就是「解几帧背景视频就不动了」。
+         *
+         * 关掉旧解码器再新建：`close()` 会释放它的在途输出。
+         */
+        if (this.decoder.state !== "closed") {
+            try {
+                this.decoder.close();
+            } catch {
+                // 已经关了 / 正在关，忽略
+            }
+        }
+        this.decoder = this.createDecoder();
         this.decoder.configure(this.config);
         this.fedUpTo = start;
         this.pendingReset = true;
@@ -833,14 +863,21 @@ export class VideoRenderingSource {
         let estimated = Math.max(1, Math.round(this.duration * fps));
 
         const pushReverseGop = () => {
-            // 倒序编码：最后一个帧做关键帧，其余做 P 帧（不建反向流的话直接丢掉）
-            if (reverseEncoder) {
-                for (let i = gopBuffer.length - 1; i >= 0; i--) {
-                    reverseEncoder.encode(gopBuffer[i]!, { keyFrame: i === gopBuffer.length - 1 });
+            try {
+                // 倒序编码：最后一个帧做关键帧，其余做 P 帧（不建反向流的话直接丢掉）
+                if (reverseEncoder) {
+                    for (let i = gopBuffer.length - 1; i >= 0; i--) {
+                        reverseEncoder.encode(gopBuffer[i]!, { keyFrame: i === gopBuffer.length - 1 });
+                    }
                 }
+            } catch (error) {
+                // 编码器已出错时 encode 会抛；记下来让主循环退出
+                this.error = error instanceof Error ? error : new Error(String(error));
+            } finally {
+                // 无论如何都要把这一批帧还回去，否则它们会被 GC 掉并占住纹理
+                for (const frame of gopBuffer) frame.close();
+                gopBuffer = [];
             }
-            for (const frame of gopBuffer) frame.close();
-            gopBuffer = [];
         };
 
         const forwardEncoder = new VideoEncoder({
@@ -892,8 +929,14 @@ export class VideoRenderingSource {
                     timestamp: Math.round(i * 1e6 / fps),
                     duration: Math.round(1e6 / fps)
                 });
-                forwardEncoder.encode(scaled, { keyFrame: i % gop === 0 });
-                gopBuffer.push(scaled);
+                try {
+                    forwardEncoder.encode(scaled, { keyFrame: i % gop === 0 });
+                    gopBuffer.push(scaled);
+                } catch (error) {
+                    // encode 抛错时这帧不能留在外面等 GC —— 立刻还回去
+                    try { scaled.close(); } catch { }
+                    this.error = error instanceof Error ? error : new Error(String(error));
+                }
                 if (gopBuffer.length >= gop) pushReverseGop();
                 if (this.onProgress && (i & 31) === 0) {
                     this.onProgress(Math.min(1, i / estimated), "transcode");
