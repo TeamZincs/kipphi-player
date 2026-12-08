@@ -85,6 +85,16 @@ export interface VideoSourceOptions {
     /** 每个方向最多保留多少帧 @default 12 */
     bufferSize?: number;
     /**
+     * **显式覆盖**链表里保留的 `VideoFrame` 数（不传则按 `bufferSize` 推算）。
+     *
+     * WebView2 的硬件 H.264 解码器输出池只有 6 张左右：保留 6 帧会把池子占满，
+     * 解码器不再吐帧（`count=6 / queue=6 / configured`）。Electron 的 Chromium
+     * 池子更大，保留 6 帧可以稳定跑满 60fps。
+     *
+     * 所以由宿主决定：Electron 不传（保持默认），Tauri/WebView2 传 4。
+     */
+    retainFrames?: number;
+    /**
      * 保留源的 alpha 通道（RGBA 视频），**缺省自动探测**
      *
      * 只有 VP8 / VP9 能携带 alpha，H.264 一律丢掉 —— 所以开了之后重编码只用
@@ -241,7 +251,9 @@ class DirStream {
         /** 直通模式：帧号按解出来的顺序编号，时间戳记进 frameTimes */
         private readonly bySequence = false,
         /** 帧号 → 源时间戳（秒）；直通模式下由这里填 */
-        private readonly frameTimes: number[] = []
+        private readonly frameTimes: number[] = [],
+        /** 显式覆盖保留帧数；见 {@link VideoSourceOptions.retainFrames} */
+        private readonly retainFrames?: number
     ) {
         // 往前喂半个窗口就够了：喂得越深，每次重定位（拖进度条）要解的帧越多，
         // 手感越迟钝；而吞吐量只取决于解码器本身，喂得多并不会更快
@@ -251,19 +263,8 @@ class DirStream {
         // 就没有缓冲可写，会把队列堵死（实测：攥 9 帧时收 23 块只吐出 6 帧，
         // 之后队列一直卡在 9）。
         //
-        /*
-         * 直通模式只需要「当前这一帧」，直接压到 3。
-         *
-         * 回放模式**不能等于 window**：`ensure()` 在 `decodeQueueSize >= window`
-         * 时就停手，而链表如果把 `window` 张输出纹理全攥着，解码器就没有空闲
-         * 纹理可写 —— 队列里的块永远出不来，`state` 还是 configured。
-         *
-         * 实测 `window = 6` 时，`retain = 6` 会卡在 `count=6 / queue=6`；
-         * 留两帧余量即可。上限 4 是经验值（够 take 取到当前帧 + 前后一点）。
-         */
-        this.retain = bySequence
-            ? 3
-            : Math.max(3, Math.min(4, this.window - 2));
+        // 直通模式更是只需要「当前这一帧」，直接压到 3。
+        this.retain = this.retainFrames ?? (bySequence ? 3 : Math.max(4, this.lookahead + 3));
         this.decoder = this.createDecoder();
         this.decoder.configure(config);
     }
@@ -611,6 +612,8 @@ export class VideoRenderingSource {
     private readonly sourceChunks: EncodedVideoChunk[] = [];
     /** 保留 alpha 的开关；`null` = 按源 codec 自动判断（见 {@link VideoSourceOptions.alpha}） */
     private readonly alphaOption: boolean | null;
+    /** 显式覆盖保留帧数；见 {@link VideoSourceOptions.retainFrames} */
+    private readonly retainFrames: number | undefined;
 
     private constructor(source: File | string, options: VideoSourceOptions = {}) {
         this.source = source;
@@ -624,6 +627,7 @@ export class VideoRenderingSource {
         this.buildReverse = options.reverse ?? true;
         this.sequential = options.sequential ?? false;
         this.alphaOption = options.alpha ?? null;
+        this.retainFrames = options.retainFrames;
         this.onProgress = options.onProgress;
         this.demuxer = new WebDemuxer({
             wasmFilePath: wasmPath === undefined ? undefined : absoluteWasmPath(wasmPath)
@@ -749,7 +753,8 @@ export class VideoRenderingSource {
                 this.total, this.gop, this.fps, this.window,
                 this.replayConfig, this.replayError,
                 this.sequential,
-                this.frameTimes
+                this.frameTimes,
+                this.retainFrames
             );
         }
         if (!this.current) this.current = this.forward;
@@ -763,7 +768,8 @@ export class VideoRenderingSource {
         if (!this.backwardChunks) return null;
 
         this.backward = new DirStream(true, this.backwardChunks, this.total, this.gop, this.fps,
-            this.window, this.replayConfig!, this.replayError);
+            this.window, this.replayConfig!, this.replayError,
+            false, undefined, this.retainFrames);
 
         return this.backward;
     }
