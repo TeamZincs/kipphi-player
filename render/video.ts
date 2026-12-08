@@ -82,8 +82,10 @@ export interface VideoSourceOptions {
     mask?: Blob | File | string;
     /** 抓帧预处理的进度回调（0~1），用预生成遮罩时不会触发 */
     alphaProgress?: (percent: number) => void;
-    /** 每个方向最多保留多少帧 @default 12 */
+    /** 解码队列里允许排队的压缩块上限（不占输出纹理） @default 12 */
     bufferSize?: number;
+    /** 预解码前瞻帧数；不传时按 `bufferSize / 2` 推算 */
+    lookahead?: number;
     /**
      * **显式覆盖**链表里保留的 `VideoFrame` 数（不传则按 `bufferSize` 推算）。
      *
@@ -94,6 +96,15 @@ export interface VideoSourceOptions {
      * 所以由宿主决定：Electron 不传（保持默认），Tauri/WebView2 传 4。
      */
     retainFrames?: number;
+    /**
+     * 只按**当前请求位置**丢旧帧，不按链表长度裁剪。
+     *
+     * 解码器可以多吐几帧而不会因为“链表太长”把还没轮到的帧提前 close；
+     * 目标帧没出来时回退到上一帧，绝不取未来帧（`early` 恒为 0）。
+     *
+     * @default false（按长度裁剪，兼容旧行为）
+     */
+    trimByRequest?: boolean;
     /**
      * 保留源的 alpha 通道（RGBA 视频），**缺省自动探测**
      *
@@ -274,12 +285,14 @@ class DirStream {
         private readonly bySequence = false,
         /** 帧号 → 源时间戳（秒）；直通模式下由这里填 */
         private readonly frameTimes: number[] = [],
+        /** 显式前瞻帧数；不传按 window/2 推算 */
+        private readonly lookaheadFrames?: number,
         /** 显式覆盖保留帧数；见 {@link VideoSourceOptions.retainFrames} */
-        private readonly retainFrames?: number
+        private readonly retainFrames?: number,
+        /** 按请求位置丢旧帧：只保留 `orig` 及之后，不再按长度裁 */
+        readonly trimByRequest = false
     ) {
-        // 往前喂半个窗口就够了：喂得越深，每次重定位（拖进度条）要解的帧越多，
-        // 手感越迟钝；而吞吐量只取决于解码器本身，喂得多并不会更快
-        this.lookahead = Math.max(2, Math.floor(window / 2));
+        this.lookahead = lookaheadFrames ?? Math.max(2, Math.floor(window / 2));
 
         // 指针链表只留很少几帧：每一帧都占着解码器的一张输出纹理，攥多了解码器
         // 就没有缓冲可写，会把队列堵死（实测：攥 9 帧时收 23 块只吐出 6 帧，
@@ -341,6 +354,58 @@ class DirStream {
             this.recordPresentation(orig, best.val);
         }
         return best ? best.val : null;
+    }
+
+    /**
+     * 只丢**早于当前请求**的帧，不按链表长度裁。
+     *
+     * 旧策略是 `count > retain` 就从头丢，解码器跑前面时会把还没轮到展示的
+     * 未来帧也丢掉。这个策略只清掉已经不可能再被请求的过去帧。
+     */
+    private trimBefore(orig: number): void {
+        while (this.head && this.head.orig < orig) {
+            const node = this.head;
+            this.head = node.next;
+            if (!this.head) this.tail = null;
+            if (!node.taken) this.dropped++;
+            this.kill(node.val);
+            this.count--;
+        }
+    }
+
+    /**
+     * 取 `orig` 这一帧；目标没出来时**只回退到上一帧**，绝不取未来帧。
+     *
+     * 保留 `orig - 1` 是必要的：解码器晚一帧到的时候，如果下一次请求立刻
+     * 把 n 当“过去帧”丢掉，它就永远没机会展示了。
+     *
+     * 这样 `early` 恒为 0，晚帧由 `late` 统计。
+     */
+    takeExact(orig: number, record = false): VideoFrame | null {
+        if (record) this.trimBefore(orig - 1);
+
+        let previous: FrameNode | null = null;
+        let exact: FrameNode | null = null;
+
+        for (let n = this.head; n; n = n.next) {
+            if (n.orig === orig) {
+                exact = n;
+                break;
+            }
+
+            if (n.orig < orig) previous = n;
+        }
+
+        const best = exact ?? previous;
+
+        if (!best) return null;
+
+        if (record) {
+            best.taken = true;
+            this.recordPresentation(orig, best.val);
+        }
+
+        return best.val;
     }
 
     /**
@@ -529,6 +594,15 @@ class DirStream {
      * 拖进度条时最明显：取到的「最接近的帧」恰好就是链表头。
      */
     private trim() {
+        /*
+         * `trimByRequest` 模式只在 `takeExact()` 里按请求位置丢旧帧，
+         * 不再按长度裁。这样解码器可以多吐几帧，而不至于因为链表“太长”
+         * 把还没轮到展示的帧提前关掉。
+         *
+         * `ChunkVideoSource` 仍用按长度裁，否则它的链表会无限增长。
+         */
+        if (this.trimByRequest) return;
+
         while (this.count > this.retain && this.head) {
             const node = this.head;
             this.head = node.next;
@@ -669,8 +743,12 @@ export class VideoRenderingSource {
     private readonly sourceChunks: EncodedVideoChunk[] = [];
     /** 保留 alpha 的开关；`null` = 按源 codec 自动判断（见 {@link VideoSourceOptions.alpha}） */
     private readonly alphaOption: boolean | null;
+    /** 显式前瞻帧数；见 {@link VideoSourceOptions.lookahead} */
+    private readonly lookaheadFrames: number | undefined;
     /** 显式覆盖保留帧数；见 {@link VideoSourceOptions.retainFrames} */
     private readonly retainFrames: number | undefined;
+    /** 按请求位置丢旧帧；见 {@link VideoSourceOptions.trimByRequest} */
+    private readonly trimByRequest: boolean;
 
     private constructor(source: File | string, options: VideoSourceOptions = {}) {
         this.source = source;
@@ -684,7 +762,9 @@ export class VideoRenderingSource {
         this.buildReverse = options.reverse ?? true;
         this.sequential = options.sequential ?? false;
         this.alphaOption = options.alpha ?? null;
+        this.lookaheadFrames = options.lookahead;
         this.retainFrames = options.retainFrames;
+        this.trimByRequest = options.trimByRequest ?? false;
         this.onProgress = options.onProgress;
         this.demuxer = new WebDemuxer({
             wasmFilePath: wasmPath === undefined ? undefined : absoluteWasmPath(wasmPath)
@@ -811,7 +891,9 @@ export class VideoRenderingSource {
                 this.replayConfig, this.replayError,
                 this.sequential,
                 this.frameTimes,
-                this.retainFrames
+                this.lookaheadFrames,
+                this.retainFrames,
+                this.trimByRequest
             );
         }
         if (!this.current) this.current = this.forward;
@@ -826,7 +908,7 @@ export class VideoRenderingSource {
 
         this.backward = new DirStream(true, this.backwardChunks, this.total, this.gop, this.fps,
             this.window, this.replayConfig!, this.replayError,
-            false, undefined, this.retainFrames);
+            false, undefined, this.lookaheadFrames, this.retainFrames, this.trimByRequest);
 
         return this.backward;
     }
@@ -1283,7 +1365,15 @@ export class VideoRenderingSource {
             if (record) stream.recordPresentation(orig, stream.first);
             return stream.first;
         }
-        return stream.take(orig, record);
+
+        /*
+         * 两种取帧策略都由调用方决定：
+         * - trimByRequest：只丢过期帧 + 精确取帧/回退上一帧（early 恒 0）
+         * - 否则：旧的“取最接近帧”，允许拿未来帧，交给长度裁剪控制
+         */
+        return stream.trimByRequest
+            ? stream.takeExact(orig, record)
+            : stream.take(orig, record);
     }
 
     /**
