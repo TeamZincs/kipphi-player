@@ -619,6 +619,15 @@ export class VideoRenderingSource {
     direction = 1;
     private lastOrig = -1;
     /**
+     * 展示请求的帧号统计（只看 `getFrame(record=true)`，`prepare` 不算）。
+     *
+     * - sameReq：连续两次想要**同一个** orig（渲染重复采样）
+     * - skipReq：两次请求之间**漏问**了多少帧（orig 跳号）
+     */
+    sameReq = 0;
+    skipReq = 0;
+    private lastRequestedOrig = -1;
+    /**
      * 朝当前方向**相反**方向累积的位移（帧）。
      *
      * 时间轴抖动一帧就让 `orig` 比上一帧小，原逻辑会立刻切到反向、关掉解码器
@@ -1202,6 +1211,22 @@ export class VideoRenderingSource {
         return best;
     }
 
+    /** 记录展示请求的 orig 序列；只统计真正给渲染的那次 */
+    private recordRequest(orig: number): void {
+        if (this.lastRequestedOrig >= 0) {
+            if (orig === this.lastRequestedOrig) {
+                this.sameReq++;
+            } else {
+                const gap = Math.abs(orig - this.lastRequestedOrig) - 1;
+
+                // 大跳变是 seek，不算“漏问”；只统计连续播放中的小跳号
+                if (gap > 0 && gap < 100) this.skipReq += gap;
+            }
+        }
+
+        this.lastRequestedOrig = orig;
+    }
+
     /** 同步索取 time（秒）时刻的帧；`record=false` 用于 `prepare()` 的试探 */
     getFrame(time: number, record = true): VideoFrame | null {
         if (this.error) return null;
@@ -1212,6 +1237,9 @@ export class VideoRenderingSource {
         if (!this.current) return null;
 
         const orig = clamp(this.indexAt(time), 0, Math.max(0, this.total - 1));
+
+        if (record) this.recordRequest(orig);
+
         if (this.lastOrig >= 0 && orig !== this.lastOrig) {
             const delta = orig - this.lastOrig;
 
@@ -1287,6 +1315,9 @@ export class VideoRenderingSource {
             late: stream?.late ?? -1,
             same: stream?.same ?? -1,
             dropped: stream?.dropped ?? -1,
+            // 请求序列统计：重复请求 / 跳号请求
+            sameReq: this.sameReq,
+            skipReq: this.skipReq,
             error: this.error ? String(this.error) : null
         };
     }
@@ -1396,6 +1427,8 @@ export class VideoRenderingSource {
         next.adopt(seeds, pivotOrig);
         this.current = next;
         this.direction = dir;
+        // 换向后的第一个请求不该拿来和换向前比较
+        this.lastRequestedOrig = -1;
     }
 
     destroy() {

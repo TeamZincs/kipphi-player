@@ -2771,12 +2771,15 @@ export class Player extends EventTarget {
                                 late: number;
                                 same: number;
                                 dropped: number;
+                                sameReq: number;
+                                skipReq: number;
                             };
                         }
                         | undefined
                 )?.debugState?.();
                 const counts = debug
                     ? `  早${debug.early} 晚${debug.late} 同${debug.same} 丢${debug.dropped}`
+                        + ` 重${debug.sameReq} 跳${debug.skipReq}`
                     : "";
 
                 hud.fillText(
