@@ -146,6 +146,8 @@ interface FrameNode {
     orig: number;
     val: VideoFrame;
     next: FrameNode | null;
+    /** 是否曾经被交给渲染；用来统计「解出来但从未显示」的帧 */
+    taken?: boolean;
 }
 
 /**
@@ -218,6 +220,15 @@ class DirStream {
     early = 0;
     late = 0;
     same = 0;
+    /**
+     * 解出来、进过链表，但**从未被交给渲染**就被 close 的帧数。
+     *
+     * 它专门区分两种丢帧：
+     * - `early` 高 + `dropped` 高：解码器跑前面，帧被 trim 提前关掉
+     * - `early` 低 + `late` 高 + `dropped` 高：取样跨过了该帧（目标还没到，
+     *   下一次请求已经跳到后面，中间那帧再也没被 take）
+     */
+    dropped = 0;
     /** 上一次**展示**取到的帧时间戳；`prepare` 的试探不算 */
     private lastTakenTs: number | null = null;
     /** 直通模式下源时间戳是否单调递增（有 B 帧就不单调） */
@@ -325,7 +336,10 @@ class DirStream {
                 best = n;
             }
         }
-        if (best && record) this.recordPresentation(orig, best.val);
+        if (best && record) {
+            best.taken = true;
+            this.recordPresentation(orig, best.val);
+        }
         return best ? best.val : null;
     }
 
@@ -519,6 +533,7 @@ class DirStream {
             const node = this.head;
             this.head = node.next;
             if (!this.head) this.tail = null;
+            if (!node.taken) this.dropped++;
             this.kill(node.val);
             this.count--;
         }
@@ -527,6 +542,7 @@ class DirStream {
     dropAll() {
         for (let n = this.head; n;) {
             const next = n.next;
+            if (!n.taken) this.dropped++;
             this.kill(n.val);
             n = next;
         }
@@ -1270,6 +1286,7 @@ export class VideoRenderingSource {
             early: stream?.early ?? -1,
             late: stream?.late ?? -1,
             same: stream?.same ?? -1,
+            dropped: stream?.dropped ?? -1,
             error: this.error ? String(this.error) : null
         };
     }
