@@ -259,6 +259,14 @@ class DirStream {
     fedUpTo = 0;
     /** 已经重新定位、但新帧还没到（此时不能再 reset，否则永远解不出帧） */
     pendingReset = false;
+    /**
+     * seek 目标帧；非 null 表示正在重新定位。
+     *
+     * seek 期间不能按请求位置裁旧帧 —— `resetTo()` 特意保留了旧帧做兜底，
+     * 裁掉它们会让拖条时直接返回 null（画面空白）。目标帧到达、或者解码器
+     * 已经越过目标之后，再恢复正常裁剪。
+     */
+    private seekTarget: number | null = null;
     /** 预解码的前瞻帧数 */
     readonly lookahead: number;
 
@@ -374,6 +382,75 @@ class DirStream {
     }
 
     /**
+     * 重定位时只留**离目标最近的一帧**当兜底，其余全部关掉。
+     *
+     * `resetTo()` 以前为了 seek 不空白保留整条链表；按请求裁剪的模式下没有
+     * 长度上限，连续拖动会留下大量旧位置的帧（实测涨到 500+），既污染
+     * “最近帧”又会占满纹理池。
+     */
+    private keepNearest(orig: number): void {
+        if (!this.trimByRequest) return;
+
+        let best: FrameNode | null = null;
+        let bestDelta = Infinity;
+
+        for (let n = this.head; n; n = n.next) {
+            const delta = Math.abs(n.orig - orig);
+
+            if (delta < bestDelta) {
+                bestDelta = delta;
+                best = n;
+            }
+        }
+
+        for (let n = this.head; n;) {
+            const next = n.next;
+
+            if (n !== best) {
+                if (!n.taken) this.dropped++;
+                this.kill(n.val);
+                this.count--;
+            }
+
+            n = next;
+        }
+
+        this.head = best;
+        this.tail = best;
+        if (best) best.next = null;
+    }
+
+    /** 目标帧到达后，清掉目标窗口之外的旧帧（尤其是反方向 seek 留下的未来帧） */
+    private trimAround(orig: number): void {
+        if (!this.trimByRequest) return;
+
+        const low = orig - 1;
+        const high = orig + this.window;
+        let previous: FrameNode | null = null;
+
+        for (let n = this.head; n;) {
+            const next = n.next;
+
+            if (n.orig < low || n.orig > high) {
+                if (previous) previous.next = next;
+                else this.head = next;
+
+                if (this.tail === n) this.tail = previous;
+
+                if (!n.taken) this.dropped++;
+                this.kill(n.val);
+                this.count--;
+            } else {
+                previous = n;
+            }
+
+            n = next;
+        }
+
+        if (!this.head) this.tail = null;
+    }
+
+    /**
      * 取 `orig` 这一帧；目标没出来时**只回退到上一帧**，绝不取未来帧。
      *
      * 保留 `orig - 1` 是必要的：解码器晚一帧到的时候，如果下一次请求立刻
@@ -382,7 +459,8 @@ class DirStream {
      * 这样 `early` 恒为 0，晚帧由 `late` 统计。
      */
     takeExact(orig: number, record = false): VideoFrame | null {
-        if (record) this.trimBefore(orig - 1);
+        // seek 期间保留兜底帧，不按请求位置裁
+        if (record && this.seekTarget === null) this.trimBefore(orig - 1);
 
         let previous: FrameNode | null = null;
         let exact: FrameNode | null = null;
@@ -396,16 +474,47 @@ class DirStream {
             if (n.orig < orig) previous = n;
         }
 
-        const best = exact ?? previous;
+        if (exact) {
+            if (this.seekTarget !== null) this.trimAround(orig);
 
-        if (!best) return null;
+            this.seekTarget = null;
 
-        if (record) {
-            best.taken = true;
-            this.recordPresentation(orig, best.val);
+            if (record) {
+                exact.taken = true;
+                this.recordPresentation(orig, exact.val);
+            }
+
+            return exact.val;
         }
 
-        return best.val;
+        /*
+         * seek 期间目标还没到：允许拿“最近帧”（包括未来帧）先顶上，
+         * 否则拖条时会空白。正常播放不走这里，所以 `early` 仍然恒为 0。
+         */
+        if (this.seekTarget !== null) {
+            const fallback = this.take(orig, record);
+
+            // 解码器已经越过目标，说明没法再拿到精确帧了，恢复正常裁剪
+            if (this.tail && this.tail.orig > orig) this.seekTarget = null;
+
+            return fallback;
+        }
+
+        if (!previous) {
+            /*
+             * 连上一帧都没有（典型是向前拖到未解码区域）：退回最近帧，
+             * 保证画面不空白。正常播放时 `trimBefore(orig - 1)` 会保留
+             * 上一帧，不会走到这里。
+             */
+            return this.take(orig, record);
+        }
+
+        if (record) {
+            previous.taken = true;
+            this.recordPresentation(orig, previous.val);
+        }
+
+        return previous.val;
     }
 
     /**
@@ -477,6 +586,14 @@ class DirStream {
         if (this.pendingReset) return false; // 已经定位过了，等帧到
         if (!this.tail) return true;
         const last = this.toPos(this.tail.orig);
+
+        /*
+         * 向前大跳（拖进度条）不能靠顺序解码追：目标可能在几百帧之外，
+         * `ensure()` 会从当前 fed 位置一路喂过去，期间画面一直没帧。
+         * 跳得超过一个窗口就重定位到目标附近的关键帧。
+         */
+        if (pos > last + this.window) return true;
+
         if (pos >= last) return false;
         return pos < last - this.window;
     }
@@ -491,6 +608,10 @@ class DirStream {
             if (this.chunks[i]!.type === "key") { start = i; break; }
         }
         this.resets++;
+
+        // 只留一帧旧画面做 seek 兜底，避免旧位置的帧越积越多
+        this.keepNearest(this.toOrig(pos));
+
         /*
          * **不要用 `reset()`。**
          *
@@ -516,6 +637,7 @@ class DirStream {
         this.decoder.configure(this.config);
         this.fedUpTo = start;
         this.pendingReset = true;
+        this.seekTarget = pos;
     }
 
     /** 补帧到 pos（含前瞻） */
