@@ -209,6 +209,17 @@ class DirStream {
     /** 解码器交过来的帧数 / 我们关掉的帧数（排查泄漏用，两者应该基本相等） */
     received = 0;
     closed = 0;
+    /**
+     * 真正交给渲染的取帧统计：
+     * - early：取到的帧**比请求的新**（解码器跑在前面）
+     * - late：取到的帧**比请求的旧**（目标还没解出来，退而求其次）
+     * - same：连续两次拿到同一个 timestamp（相位漂移 / 解码器没吐新帧）
+     */
+    early = 0;
+    late = 0;
+    same = 0;
+    /** 上一次**展示**取到的帧时间戳；`prepare` 的试探不算 */
+    private lastTakenTs: number | null = null;
     /** 直通模式下源时间戳是否单调递增（有 B 帧就不单调） */
     ordered = true;
 
@@ -304,7 +315,7 @@ class DirStream {
      * 画的地方（`drawImage` / `texImage2D` / `copyExternalImageToTexture`）
      * 都是在调用那一刻就把画面快照走了，返回之后这一帧就可以回收。
      */
-    take(orig: number): VideoFrame | null {
+    take(orig: number, record = false): VideoFrame | null {
         let best: FrameNode | null = null;
         let bestDelta = Infinity;
         for (let n = this.head; n; n = n.next) {
@@ -314,7 +325,28 @@ class DirStream {
                 best = n;
             }
         }
+        if (best && record) this.recordPresentation(orig, best.val);
         return best ? best.val : null;
+    }
+
+    /**
+     * 记录一次**展示**取帧。`prepare()` 里的试探性 `getFrame()` 不记录，
+     * 否则等待过程会把 early/late/same 全部刷爆。
+     */
+    recordPresentation(orig: number, frame: VideoFrame): void {
+        if (orig > 0) {
+            const got = Math.round(frame.timestamp / 1e6 * this.fps);
+            const delta = got - orig;
+
+            if (delta > 0) this.early++;
+            else if (delta < 0) this.late++;
+        }
+
+        if (this.lastTakenTs !== null && frame.timestamp === this.lastTakenTs) {
+            this.same++;
+        }
+
+        this.lastTakenTs = frame.timestamp;
     }
 
     /** 等「下一帧解出来」的挂起者 */
@@ -1154,8 +1186,8 @@ export class VideoRenderingSource {
         return best;
     }
 
-    /** 同步索取 time（秒）时刻的帧 */
-    getFrame(time: number): VideoFrame | null {
+    /** 同步索取 time（秒）时刻的帧；`record=false` 用于 `prepare()` 的试探 */
+    getFrame(time: number, record = true): VideoFrame | null {
         if (this.error) return null;
 
         // 正向流按需建；还没这个函数的时候 current 是空的
@@ -1203,8 +1235,11 @@ export class VideoRenderingSource {
 
         stream.ensure(feed);
         // 负时间（以及 time 很小）一律给第一帧
-        if (orig <= 0 && stream.first) return stream.first;
-        return stream.take(orig);
+        if (orig <= 0 && stream.first) {
+            if (record) stream.recordPresentation(orig, stream.first);
+            return stream.first;
+        }
+        return stream.take(orig, record);
     }
 
     /**
@@ -1231,6 +1266,10 @@ export class VideoRenderingSource {
             // 解码器交过来多少帧、我们关掉多少帧；两者差得远就是泄漏
             received: stream?.received ?? -1,
             closed: stream?.closed ?? -1,
+            // 展示取帧统计：早于/晚于请求、连续同帧
+            early: stream?.early ?? -1,
+            late: stream?.late ?? -1,
+            same: stream?.same ?? -1,
             error: this.error ? String(this.error) : null
         };
     }
@@ -1280,7 +1319,7 @@ export class VideoRenderingSource {
             const target = clamp(Math.round(time * this.fps), 0, Math.max(0, this.total - 1));
 
             while (this.frameTimes.length <= target && !this.error && performance.now() < deadline) {
-                this.getFrame(time);
+                this.getFrame(time, false);
                 await stream.waitFrame(8);
             }
 
@@ -1300,7 +1339,7 @@ export class VideoRenderingSource {
             if (performance.now() >= deadline) return;
 
             // 重新定位一次：这一轮 await 期间可能换了方向或者重定位过
-            this.getFrame(time);
+            this.getFrame(time, false);
 
             // 等下一帧解出来（不是睡固定时间：定时器会被钳到 4ms，白等）
             await current.waitFrame(8);

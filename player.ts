@@ -2763,9 +2763,23 @@ export class Player extends EventTarget {
                 const name = names[i]!;
                 // Windows 路径可能用反斜杠，统一按两种分隔符取文件名
                 const label = name.split(/[\\/]/).pop() ?? name;
+                const debug = (
+                    this.videoMapping.get(name) as
+                        | {
+                            debugState?: () => {
+                                early: number;
+                                late: number;
+                                same: number;
+                            };
+                        }
+                        | undefined
+                )?.debugState?.();
+                const counts = debug
+                    ? `  早${debug.early} 晚${debug.late} 同${debug.same}`
+                    : "";
 
                 hud.fillText(
-                    `${label}: ${this.videoFps(name)} fps`,
+                    `${label}: ${this.videoFps(name)} fps${counts}`,
                     canvas.width - 36,
                     canvas.height - 8 - i * 20,
                 );
