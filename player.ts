@@ -1943,6 +1943,14 @@ export class Player extends EventTarget {
     chart: Chart;
 // #begin(default,simulator)
     audio: HTMLAudioElement;
+    /**
+     * 把 `<audio>` 接进 Web Audio 用的上下文（没接上就是 null）。
+     *
+     * Android WebView 上裸 `<audio>` 起播时 `currentTime` 会先走几十毫秒、
+     * 卡住约 300ms 再继续，时间轴就表现为「闪一下 → 停一下 → 才正常流动」。
+     * 接到 AudioContext 后媒体时钟由音频线程驱动，`currentTime` 每帧连续更新。
+     */
+    private audioContext: AudioContext | null = null;
 // #end
     audioProcessor: AudioProcessor;
 // #begin(default,simulator)
@@ -2273,8 +2281,31 @@ export class Player extends EventTarget {
         this.audio.addEventListener("ended", () => {
             this.playing = false;
         })
+        this.attachAudioContext(audio);
 // #end
     }
+
+// #begin(default,simulator)
+    /**
+     * 把 `<audio>` 接到 Web Audio（MediaElementAudioSourceNode）。
+     *
+     * 复用 AudioProcessor 的 AudioContext：同一个音频设备和时钟，也少建一个上下文。
+     * 已经接过的元素会抛 InvalidStateError，直接退回原来的直接播放。
+     */
+    private attachAudioContext(audio: HTMLAudioElement): void {
+        if (typeof AudioContext === "undefined") return;
+
+        try {
+            const context = this.audioProcessor?.audioContext ?? new AudioContext();
+            const source = context.createMediaElementSource(audio);
+
+            source.connect(context.destination);
+            this.audioContext = context;
+        } catch {
+            // 已经接过 / 环境不支持
+        }
+    }
+// #end
 
     /**
      * 创建播放器的唯一推荐入口。
@@ -4605,6 +4636,10 @@ export class Player extends EventTarget {
         this.lastBeats = this.beats
     }
     play() {
+        // 自动播放策略可能让 AudioContext 处于 suspended，点播放时顺手恢复
+        if (this.audioContext && this.audioContext.state !== "running") {
+            void this.audioContext.resume();
+        }
         this.audio.play()
         this.playing = true;
         /*
