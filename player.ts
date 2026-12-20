@@ -2370,6 +2370,8 @@ export class Player extends EventTarget {
     private clockReal = 0;
     /** 平滑之后的时间（秒，还没扣 chart.offset / 加 baseOffset） */
     private clockValue = Number.NaN;
+    /** 刚调过 play()，音频时钟还没真正开始走（起播有延迟） */
+    private clockPending = false;
 
     /**
      * 每帧开头调一次，把音频时钟插值成连续时间
@@ -2380,9 +2382,56 @@ export class Player extends EventTarget {
     private updateClock(): void {
         const audio = this.audio?.currentTime ?? 0;
         const now = performance.now();
+        const rate = this.audio?.playbackRate || 1;
 
-        if (!this.smoothTime || this.offlineTime !== null || !this.playing
-            || audio !== this.clockAudio) {
+        if (!this.smoothTime || this.offlineTime !== null || !this.playing) {
+            this.clockAudio = audio;
+            this.clockReal = now;
+            this.clockValue = audio;
+            this.clockPending = false;
+
+            return;
+        }
+
+        /*
+         * 起播时 audio.play() 到 currentTime 真正开始走之间有延迟。
+         *
+         * 这段时间如果照常外推，会把整段起播延迟当成「音频没更新」直接顶到
+         * 60ms 上限；等音频一动又弹回真实位置 —— 表现就是每次点播放，
+         * 编辑器时间轴先跳一下再弹回去。等音频时钟第一次变化后再开始平滑。
+         */
+        if (this.clockPending) {
+            if (audio === this.clockAudio) {
+                this.clockReal = now;
+                this.clockValue = audio;
+
+                return;
+            }
+
+            this.clockPending = false;
+        }
+
+        const elapsed = Math.max(0, (now - this.clockReal) / 1000) * rate;
+        // 最多领先音频时钟 60ms（按真实时间算，乘倍速换算成音频时间）
+        const predicted = Math.min(this.clockValue + elapsed, audio + 0.06 * rate);
+
+        if (audio === this.clockAudio) {
+            this.clockValue = predicted;
+            this.clockReal = now;
+
+            return;
+        }
+
+        /*
+         * 音频时钟更新了（手机常见 24Hz，每次新值可能带几毫秒的观测/量化误差）。
+         *
+         * 之前直接 `clockValue = audio` 吸附，结果每来一次新值就把时间轴拽一下，
+         * 播放时整条时间轴一直在小幅抖动。现在只消化一部分误差，让剩下几毫秒
+         * 在接下来几帧里平滑收敛；只有偏差很大（seek 等跳变）才直接对齐。
+         */
+        const error = audio - predicted;
+
+        if (Math.abs(error) > 0.15) {
             this.clockAudio = audio;
             this.clockReal = now;
             this.clockValue = audio;
@@ -2390,8 +2439,10 @@ export class Player extends EventTarget {
             return;
         }
 
-        // 插值最多领先 60ms：音频停更时别越飘越远
-        this.clockValue = audio + Math.min((now - this.clockReal) / 1000, 0.06);
+        // 播放中时钟只前进不后退，避免修正量把画面往回拽
+        this.clockValue = Math.max(this.clockValue, predicted + error * 0.25);
+        this.clockReal = now;
+        this.clockAudio = audio;
     }
 
     get time(): number {
@@ -4556,6 +4607,17 @@ export class Player extends EventTarget {
     play() {
         this.audio.play()
         this.playing = true;
+        /*
+         * 重新锚定平滑时钟，并标记「等音频真正开始走」。
+         *
+         * 暂停期间 clockReal 停在旧时刻，直接恢复会让第一帧把整段停顿当成
+         * 音频未更新而外推满 60ms，时间轴先跳一下再弹回。
+         */
+        const audio = this.audio.currentTime ?? 0;
+        this.clockAudio = audio;
+        this.clockReal = performance.now();
+        this.clockValue = audio;
+        this.clockPending = true;
         this.update();
         this.dispatchEvent(new Event("play"));
     }
