@@ -380,6 +380,17 @@ export class Player extends EventTarget {
     showsLineID = false;
     showsRenderingBaseline = false;
     showsLineCurve = false;
+    /**
+     * 右下角显示每个**活跃背景视频**的真实帧率（默认关）。
+     *
+     * 统计的是「这一秒里实际画出了多少个不同时间戳的 VideoFrame」，不是
+     * `requestAnimationFrame` 的次数 —— 解码器复用同一帧时不会虚高。
+     *
+     * ```ts
+     * player.showsVideoStats = true;
+     * ```
+     */
+    showsVideoStats = false;
     curveFPS = 15;
     curveMinDuration = 4;
     /** In Seconds */
@@ -474,6 +485,18 @@ export class Player extends EventTarget {
     textureMapping: Map<string, ImageBitmap> = new Map();
     videoMapping: Map<string, VideoFrameSource> = new Map();
 
+    /** 本帧正在播的背景视频路径（`drawStats` 用） */
+    private activeVideos: string[] = [];
+    /**
+     * 每个背景视频最近 1 秒**实际画出**的帧时间戳。
+     *
+     * 只记时间戳，不持有 `VideoFrame` —— 否则会把解码器的输出纹理池占住。
+     */
+    private readonly videoFrameLog = new Map<
+        string,
+        { timestamp: number; at: number }[]
+    >();
+
     /* ---------------------------- 资源加载 ---------------------------- */
 
     /** 资源适配器，由 {@linkcode use} 设置 */
@@ -553,6 +576,8 @@ export class Player extends EventTarget {
 
     }
 
+
+
     /**
      * 创建播放器的唯一推荐入口。
      *
@@ -621,6 +646,8 @@ export class Player extends EventTarget {
     private clockReal = 0;
     /** 平滑之后的时间（秒，还没扣 chart.offset / 加 baseOffset） */
     private clockValue = Number.NaN;
+    /** 刚调过 play()，音频时钟还没真正开始走（起播有延迟） */
+    private clockPending = false;
 
     /**
      * 每帧开头调一次，把音频时钟插值成连续时间
@@ -631,9 +658,56 @@ export class Player extends EventTarget {
     private updateClock(): void {
         const audio = this.audio?.currentTime ?? 0;
         const now = performance.now();
+        const rate = this.audio?.playbackRate || 1;
 
-        if (!this.smoothTime || this.offlineTime !== null || !this.playing
-            || audio !== this.clockAudio) {
+        if (!this.smoothTime || this.offlineTime !== null || !this.playing) {
+            this.clockAudio = audio;
+            this.clockReal = now;
+            this.clockValue = audio;
+            this.clockPending = false;
+
+            return;
+        }
+
+        /*
+         * 起播时 audio.play() 到 currentTime 真正开始走之间有延迟。
+         *
+         * 这段时间如果照常外推，会把整段起播延迟当成「音频没更新」直接顶到
+         * 60ms 上限；等音频一动又弹回真实位置 —— 表现就是每次点播放，
+         * 编辑器时间轴先跳一下再弹回去。等音频时钟第一次变化后再开始平滑。
+         */
+        if (this.clockPending) {
+            if (audio === this.clockAudio) {
+                this.clockReal = now;
+                this.clockValue = audio;
+
+                return;
+            }
+
+            this.clockPending = false;
+        }
+
+        const elapsed = Math.max(0, (now - this.clockReal) / 1000) * rate;
+        // 最多领先音频时钟 60ms（按真实时间算，乘倍速换算成音频时间）
+        const predicted = Math.min(this.clockValue + elapsed, audio + 0.06 * rate);
+
+        if (audio === this.clockAudio) {
+            this.clockValue = predicted;
+            this.clockReal = now;
+
+            return;
+        }
+
+        /*
+         * 音频时钟更新了（手机常见 24Hz，每次新值可能带几毫秒的观测/量化误差）。
+         *
+         * 之前直接 `clockValue = audio` 吸附，结果每来一次新值就把时间轴拽一下，
+         * 播放时整条时间轴一直在小幅抖动。现在只消化一部分误差，让剩下几毫秒
+         * 在接下来几帧里平滑收敛；只有偏差很大（seek 等跳变）才直接对齐。
+         */
+        const error = audio - predicted;
+
+        if (Math.abs(error) > 0.15) {
             this.clockAudio = audio;
             this.clockReal = now;
             this.clockValue = audio;
@@ -641,8 +715,10 @@ export class Player extends EventTarget {
             return;
         }
 
-        // 插值最多领先 60ms：音频停更时别越飘越远
-        this.clockValue = audio + Math.min((now - this.clockReal) / 1000, 0.06);
+        // 播放中时钟只前进不后退，避免修正量把画面往回拽
+        this.clockValue = Math.max(this.clockValue, predicted + error * 0.25);
+        this.clockReal = now;
+        this.clockAudio = audio;
     }
 
     get time(): number {
@@ -792,6 +868,50 @@ export class Player extends EventTarget {
             found.push({ source, time: local });
         }
         return found;
+    }
+
+    /**
+     * 记录一帧**实际画出来**的视频帧。
+     *
+     * 同一个 `timestamp` 连续出现说明解码器还没吐新帧、渲染复用了旧帧，
+     * 这时不计入帧率 —— 否则 rAF 60Hz 会把 30fps 的源显示成 60fps。
+     */
+    private trackVideoFrame(name: string, frame: { timestamp: number }): void {
+        const now = performance.now();
+        let log = this.videoFrameLog.get(name);
+
+        if (!log) {
+            log = [];
+            this.videoFrameLog.set(name, log);
+        }
+
+        const last = log[log.length - 1];
+
+        if (!last || last.timestamp !== frame.timestamp) {
+            log.push({ timestamp: frame.timestamp, at: now });
+        }
+
+        this.pruneVideoFrames(log, now);
+    }
+
+    /** 最近 1 秒画出的不同视频帧数 ≈ 该视频的真实帧率 */
+    private videoFps(name: string): number {
+        const log = this.videoFrameLog.get(name);
+
+        if (!log) return 0;
+
+        const now = performance.now();
+
+        this.pruneVideoFrames(log, now);
+
+        return log.length;
+    }
+
+    private pruneVideoFrames(
+        log: { timestamp: number; at: number }[],
+        now: number,
+    ): void {
+        while (log.length > 0 && now - log[0]!.at > 1000) log.shift();
     }
 
     /**
@@ -1079,10 +1199,16 @@ export class Player extends EventTarget {
             if (videoEle.duration > 0 && videoTime >= videoEle.duration) {
                 continue;
             }
+            /*
+             * 先进活跃列表再取帧：取不到帧时帧率应该显示 0，而不是整个视频
+             * 从右下角消失 —— 那会把「解码停了」看成「视频没在播」。
+             */
+            this.activeVideos.push(name);
             const fr = videoEle.getFrame(videoTime);
             if (!fr) {
                 continue;
             }
+            this.trackVideoFrame(name, fr);
             const videoScale = bgVideo.scale;
             // alpha/dim 是**视频局部时间**的序列
             const dim = bgVideo.evalDim(renderingBeats);
