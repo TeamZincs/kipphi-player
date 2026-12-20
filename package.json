@@ -26,7 +26,7 @@
   "yaml": "^2.8.2"
  },
  "scripts": {
-  "release": "py build/release.py",
+  "release": "bun scripts/release.mjs",
   "build:simulator": "bun build/simulator.ts"
  },
  "exports": {

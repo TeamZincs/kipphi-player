@@ -1,0 +1,53 @@
+name: publish
+
+# 推 v* tag 触发（由 scripts/release.mjs 打 tag），也可以手动触发。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Verify version
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+            echo "tag $GITHUB_REF_NAME 与 package.json 版本 v$VERSION 不一致"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      # kipphi 由上游仓库先发；本地可以一次推两个仓库，所以这里挂起等待
+      - name: Wait for kipphi on npm
+        shell: bash
+        run: |
+          KIPPHI_VERSION=$(node -p "require('./package.json').dependencies.kipphi")
+          node scripts/wait-npm.mjs "kipphi@$KIPPHI_VERSION"
+
+      - name: Publish to npm
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if npm view "kipphi-player@$VERSION" version >/dev/null 2>&1; then
+            echo "kipphi-player@$VERSION 已发布，跳过"
+            exit 0
+          fi
+
+          TAG=$(node -p "const v=process.env.VERSION; (v.match(/-(alpha|beta|rc)/) || [])[1] || 'latest'")
+          echo "publishing kipphi-player@$VERSION with tag $TAG"
+          npm publish --access public --tag "$TAG"
