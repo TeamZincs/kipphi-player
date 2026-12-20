@@ -9,6 +9,8 @@ on:
 
 permissions:
   contents: read
+  # npm trusted publishing 通过 GitHub OIDC 鉴权，不需要 NPM_TOKEN
+  id-token: write
 
 jobs:
   publish:
@@ -18,8 +20,11 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
+
+      - name: Update npm
+        run: npm install -g npm@latest && npm --version
 
       - name: Verify version
         shell: bash
@@ -40,8 +45,6 @@ jobs:
 
       - name: Publish to npm
         shell: bash
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if npm view "kipphi-player@$VERSION" version >/dev/null 2>&1; then
             echo "kipphi-player@$VERSION 已发布，跳过"
