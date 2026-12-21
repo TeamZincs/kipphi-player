@@ -36,6 +36,14 @@ jobs:
         with:
           bun-version: latest
 
+      # 版本 bump 推到 master 时 kipphi 的 publish workflow 可能还没跑完，
+      # bun install 会因 npm 上查不到对应版本直接失败，先挂起等待
+      - name: Wait for kipphi on npm
+        shell: bash
+        run: |
+          KIPPHI_VERSION=$(node -p "require('./package.json').dependencies.kipphi")
+          node scripts/wait-npm.mjs "kipphi@$KIPPHI_VERSION"
+
       # condcomp 是本地 link 的开发依赖（仓库里没有这个目录），CI 用不到它，
       # 所以只装运行时依赖，避免 link 失败
       - name: 安装播放器依赖
