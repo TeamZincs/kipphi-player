@@ -4808,8 +4808,9 @@ export class Player extends EventTarget {
         if (!adapter) return this.warnNoAdapter();
         const shader = await this.fetchResource("shader", path, adapter.shader?.(path));
         if (!shader) return;
-        // 注册名必须和谱面里的 effect.shader 完全一致，否则查不到
-        if (!shader.name) shader.name = path;
+        // 注册名必须和谱面里的 effect.shader 完全一致，否则查不到；
+        // 适配器可能返回去掉 `/` 前缀的路径，统一以请求的 path 为准
+        shader.name = path;
         if (gpu.kind === "webgpu" && !shader.wgsl) {
             this.warnResourceOnce(`wgsl:${path}`, `[Player] ${path} 只有 GLSL 版本，WebGPU 后端下会被跳过`);
             return;
