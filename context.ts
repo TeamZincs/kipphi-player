@@ -524,6 +524,8 @@ interface RenderBackend {
     destroyRenderTarget(handle: unknown): void;
     /** 把 EffectShader 编译成当前后端能用的东西；当前后端没有对应源码时返回 null */
     compileEffect(shader: EffectShader): CompiledEffect | null;
+    /** 显式编译一次做校验，不写入缓存；成功返回 null，失败返回错误文本 */
+    validateEffect(shader: EffectShader): Promise<string | null>;
     destroyEffect(compiled: unknown): void;
     endFrame(): void;
     destroy(): void;
@@ -842,16 +844,31 @@ class WebGL1Backend implements RenderBackend {
             gl.shaderSource(shader, source);
             gl.compileShader(shader);
             if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-                throw new Error("[AnyGPUContext2D] 着色器编译失败: " + gl.getShaderInfoLog(shader));
+                const log = gl.getShaderInfoLog(shader);
+                gl.deleteShader(shader);
+                throw new Error("[AnyGPUContext2D] 着色器编译失败: " + log);
             }
             return shader;
         };
+        const vs = compile(gl.VERTEX_SHADER, vsSource);
+        let fs: WebGLShader;
+        try {
+            fs = compile(gl.FRAGMENT_SHADER, fsSource);
+        } catch (error) {
+            gl.deleteShader(vs);
+            throw error;
+        }
         const program = gl.createProgram()!;
-        gl.attachShader(program, compile(gl.VERTEX_SHADER, vsSource));
-        gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fsSource));
+        gl.attachShader(program, vs);
+        gl.attachShader(program, fs);
         gl.linkProgram(program);
+        // 链接完 shader 对象就可以删了，留着只会泄漏
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
         if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-            throw new Error("[AnyGPUContext2D] 着色器链接失败: " + gl.getProgramInfoLog(program));
+            const log = gl.getProgramInfoLog(program);
+            gl.deleteProgram(program);
+            throw new Error("[AnyGPUContext2D] 着色器链接失败: " + log);
         }
         return program;
     }
@@ -1047,6 +1064,17 @@ class WebGL1Backend implements RenderBackend {
             compiled.userUniforms.set(name, gl.getUniformLocation(program, name));
         }
         return compiled;
+    }
+
+    async validateEffect(shader: EffectShader): Promise<string | null> {
+        if (!shader.glsl) return "当前渲染后端为 WebGL 1，需要 GLSL 片元着色器";
+        try {
+            const program = this.buildProgram(GL_EFFECT_VERTEX, buildEffectFragment(shader.glsl));
+            this.gl.deleteProgram(program);
+            return null;
+        } catch (error) {
+            return error instanceof Error ? error.message : String(error);
+        }
     }
 
     destroyEffect(compiled: unknown) {
@@ -1541,6 +1569,38 @@ class WebGPUBackend implements RenderBackend {
         };
         this.effectPrograms.set(shader, compiled);
         return compiled;
+    }
+
+    async validateEffect(shader: EffectShader): Promise<string | null> {
+        if (!shader.wgsl) return "当前渲染后端为 WebGPU，需要 WGSL 着色器";
+        try {
+            const { layout } = resolveEffectLayout(shader);
+            const names = Object.keys(layout);
+            const { fields } = buildWGSLUniformLayout(names.map(name => ({ name, components: layout[name]! })));
+            const module = this.device.createShaderModule({ code: wrapWGSL(shader.wgsl, fields, shader.wgslPrelude) });
+            if (typeof module.getCompilationInfo === "function") {
+                const info = await module.getCompilationInfo();
+                const errors = (info.messages ?? []).filter((message: any) => message.type === "error");
+                if (errors.length > 0) {
+                    return errors
+                        .map((message: any) => `line ${message.lineNum}:${message.linePos} ${message.message}`)
+                        .join("\n");
+                }
+            }
+            const pipeline = this.device.createRenderPipeline({
+                layout: "auto",
+                vertex: { module, entryPoint: "vs" },
+                fragment: { module, entryPoint: "fs", targets: [{ format: this.format, blend: {
+                    color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+                    alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+                } }] },
+                primitive: { topology: "triangle-list" },
+            });
+            void pipeline;
+            return null;
+        } catch (error) {
+            return error instanceof Error ? error.message : String(error);
+        }
     }
 
     destroyEffect(compiled: unknown) {
@@ -2488,6 +2548,11 @@ export class AnyGPUContext2D {
     /** 取已注册的着色器 */
     getShader(name: string): EffectShader | undefined {
         return this.shaderRegistry.get(name);
+    }
+
+    /** 显式编译一次着色器做校验，不写入缓存；成功返回 null，失败返回错误文本 */
+    validateShader(shader: EffectShader): Promise<string | null> {
+        return this.backend.validateEffect(shader);
     }
 
     /** 反注册着色器（会连编译结果一起释放） */

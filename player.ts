@@ -4458,6 +4458,29 @@ export class Player extends EventTarget {
     }
 
     /**
+     * 重新加载 / 覆盖一个特效着色器
+     *
+     * 同名旧着色器的编译结果会被 `gpu.addShader` 释放，下一帧按新源码编译。
+     * 同时清掉「未注册」的警告记录，之前因缺失被跳过的特效会重新参与渲染。
+     */
+    reloadShader(shader: EffectShader) {
+        if (!shader?.name) return;
+        this.warnedShaders.delete(shader.name);
+        this.gpu?.addShader(shader);
+    }
+
+    /**
+     * 显式编译一次着色器做校验
+     *
+     * 成功返回 `null`，失败返回编译 / 链接错误文本；不会改动已注册的着色器，
+     * 也不会把失败结果留在编译缓存里。
+     */
+    async validateShader(shader: EffectShader): Promise<string | null> {
+        if (!this.gpu) return null;
+        return this.gpu.validateShader(shader);
+    }
+
+    /**
      * 把谱面的 Phira 特效应用到这个帧上。
      *
      * 每个特效的作用范围（Z 轴）：
