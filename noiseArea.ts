@@ -575,6 +575,380 @@ export function styleNoiseMask(
     return target;
 }
 
+/* ------------------------------------------------------------------ *
+ * 官方风格噪点边缘
+ * ------------------------------------------------------------------ */
+
+/** 噪域渲染风格：`noise` 近似官方着色器，`flat` 为旧的平整纯色回退 */
+export type NoiseAreaRenderStyle = "noise" | "flat";
+
+/**
+ * 低分辨率遮罩的格子大小（逻辑像素）
+ *
+ * 官方 blockMask 是屏幕 1/8 分辨率、按最近邻采样；这里用 4 逻辑像素的格子
+ * 近似，既保留块状噪点，又让逐像素位移只在小图上计算。
+ */
+const NOISE_CELL_SIZE = 4;
+
+/** 官方 composeActive.glsl 里的位移参数 */
+const NOISE_DISPLACE_SPEED = 2.59;
+const NOISE_DISPLACE_STRENGTH = 0.1;
+const NOISE_DISPLACE_MAP_ST: [number, number] = [2.13, 1.02];
+
+/** 描边 / 发光的半径（低分辨率格子数，1 格 = 4 逻辑像素） */
+const NOISE_EDGE_RADIUS_CELLS = 1;
+const NOISE_GLOW_RADIUS_CELLS = 3;
+
+const NOISE_TEX_SIZE = 256;
+/**
+ * 官方 BlockNoise1.png 的统计特征：平滑噪声，标准差约 0.132（33.6/255），
+ * 相邻纹素相关系数 0.93 左右。纯白噪声会把小矩形直接打碎成散点，
+ * 这里用 6 纹素网格的平滑值噪声逼近官方的连贯波浪感。
+ */
+const NOISE_TEX_GRID_CELL = 6;
+const NOISE_TEX_STD = 33.6 / 255;
+let blockNoiseTexture: Uint8Array | null = null;
+
+/** 生成一张确定性的 256×256 平滑噪声图，等价于官方 BlockNoise1.png 的作用 */
+function getBlockNoiseTexture(): Uint8Array {
+    if (blockNoiseTexture) return blockNoiseTexture;
+    const size = NOISE_TEX_SIZE;
+    const gridSize = Math.max(2, Math.round(size / NOISE_TEX_GRID_CELL));
+    const grid = new Float32Array(gridSize * gridSize);
+    for (let y = 0; y < gridSize; y++) {
+        for (let x = 0; x < gridSize; x++) {
+            const n = Math.sin((x + 1) * 12.9898 + (y + 1) * 78.233) * 43758.5453;
+            grid[y * gridSize + x] = n - Math.floor(n);
+        }
+    }
+    const values = new Float32Array(size * size);
+    let mean = 0;
+    for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+            const fx = (x / size) * gridSize;
+            const fy = (y / size) * gridSize;
+            const x0 = Math.floor(fx);
+            const y0 = Math.floor(fy);
+            let tx = fx - x0;
+            let ty = fy - y0;
+            tx = tx * tx * (3 - 2 * tx);
+            ty = ty * ty * (3 - 2 * ty);
+            const x1 = (x0 + 1) % gridSize;
+            const y1 = (y0 + 1) % gridSize;
+            const x0m = x0 % gridSize;
+            const y0m = y0 % gridSize;
+            const a = grid[y0m * gridSize + x0m]!;
+            const b = grid[y0m * gridSize + x1]!;
+            const c = grid[y1 * gridSize + x0m]!;
+            const d = grid[y1 * gridSize + x1]!;
+            const v = a + (b - a) * tx + (c - a) * ty + (a - b - c + d) * tx * ty;
+            values[y * size + x] = v;
+            mean += v;
+        }
+    }
+    mean /= size * size;
+    let variance = 0;
+    for (let i = 0; i < values.length; i++) {
+        const d = values[i]! - mean;
+        variance += d * d;
+    }
+    const std = Math.sqrt(variance / values.length) || 1;
+    const tex = new Uint8Array(size * size);
+    const scale = NOISE_TEX_STD / std;
+    for (let i = 0; i < values.length; i++) {
+        const v = 0.5 + (values[i]! - mean) * scale;
+        tex[i] = Math.round(Math.max(0, Math.min(1, v)) * 255);
+    }
+    blockNoiseTexture = tex;
+    return tex;
+}
+
+/** 镜像重复（对应官方 texture wrap=mirror） */
+function mirrorNoiseIndex(index: number): number {
+    const period = NOISE_TEX_SIZE * 2;
+    let m = index % period;
+    if (m < 0) m += period;
+    return m < NOISE_TEX_SIZE ? m : period - 1 - m;
+}
+
+function sampleBlockNoise(u: number, v: number): number {
+    const tex = getBlockNoiseTexture();
+    const ix = mirrorNoiseIndex(Math.floor(u * NOISE_TEX_SIZE));
+    const iy = mirrorNoiseIndex(Math.floor(v * NOISE_TEX_SIZE));
+    return tex[iy * NOISE_TEX_SIZE + ix]! / 255;
+}
+
+/**
+ * 按官方 composeActive 的规则对低分辨率遮罩做噪点位移
+ *
+ * `source` / `out` 都是 `lw×lh` 的 RGBA 数据，alpha > 127 视为覆盖。
+ * 边缘采样点被 BlockNoise 噪声场推动，直边因此碎成不规则的锯齿。
+ */
+export function displaceNoiseMaskPixels(
+    source: Uint8ClampedArray,
+    out: Uint8ClampedArray,
+    lw: number,
+    lh: number,
+    time: number,
+): void {
+    const dirX = Math.SQRT1_2;
+    const dirY = Math.SQRT1_2;
+    const perpX = -dirY;
+    const perpY = dirX;
+    const t = (time / 20) * NOISE_DISPLACE_SPEED;
+    const [stX, stY] = NOISE_DISPLACE_MAP_ST;
+    for (let y = 0; y < lh; y++) {
+        const v = (y + 0.5) / lh;
+        for (let x = 0; x < lw; x++) {
+            const u = (x + 0.5) / lw;
+            const du = u * stX;
+            const dv = v * stY;
+            const a1 = sampleBlockNoise(du + dirX * t, dv + dirY * t) - 0.5;
+            const a2 = sampleBlockNoise(du + perpX * t, dv + perpY * t) - 0.5;
+            const mu = u + (dirX * a1 + perpX * a2) * NOISE_DISPLACE_STRENGTH;
+            const mv = v + (dirY * a1 + perpY * a2) * NOISE_DISPLACE_STRENGTH;
+            const sx = Math.floor(mu * lw);
+            const sy = Math.floor(mv * lh);
+            const i = (y * lw + x) * 4;
+            out[i] = 255;
+            out[i + 1] = 255;
+            out[i + 2] = 255;
+            if (sx < 0 || sy < 0 || sx >= lw || sy >= lh) {
+                out[i + 3] = 0;
+            } else {
+                out[i + 3] = source[(sy * lw + sx) * 4 + 3]! > 127 ? 255 : 0;
+            }
+        }
+    }
+}
+
+interface NoiseScratch {
+    width: number;
+    height: number;
+    lw: number;
+    lh: number;
+    lowMask: MaskCanvas;
+    lowStyled: MaskCanvas;
+    lowPaint: MaskCanvas;
+    lowDilated: MaskCanvas;
+    lowRing: MaskCanvas;
+    lowGlow: MaskCanvas;
+}
+
+let noiseScratch: NoiseScratch | null = null;
+
+function getNoiseScratch(width: number, height: number): NoiseScratch {
+    const lw = Math.max(1, Math.ceil(width / NOISE_CELL_SIZE));
+    const lh = Math.max(1, Math.ceil(height / NOISE_CELL_SIZE));
+    if (noiseScratch
+        && noiseScratch.width === width && noiseScratch.height === height
+        && noiseScratch.lw === lw && noiseScratch.lh === lh) {
+        return noiseScratch;
+    }
+    noiseScratch = {
+        width,
+        height,
+        lw,
+        lh,
+        lowMask: createMaskCanvas(lw, lh),
+        lowStyled: createMaskCanvas(lw, lh),
+        lowPaint: createMaskCanvas(lw, lh),
+        lowDilated: createMaskCanvas(lw, lh),
+        lowRing: createMaskCanvas(lw, lh),
+        lowGlow: createMaskCanvas(lw, lh),
+    };
+    return noiseScratch;
+}
+
+/** 把逻辑遮罩缩到低分辨率并二值化；`time` 非空时叠加噪点位移 */
+function drawLowResMask(
+    source: MaskCanvas,
+    scratch: NoiseScratch,
+    time: number | null,
+): MaskCanvas {
+    const { lw, lh } = scratch;
+    const ctx = getMaskContext(scratch.lowMask);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, lw, lh);
+    ctx.drawImage(
+        source as unknown as CanvasImageSource,
+        0, 0, scratch.width, scratch.height,
+        0, 0, lw, lh,
+    );
+    const image = ctx.getImageData(0, 0, lw, lh);
+    if (time === null) {
+        const data = image.data;
+        for (let i = 0; i < data.length; i += 4) {
+            const alpha = data[i + 3]! > 127 ? 255 : 0;
+            data[i] = 255;
+            data[i + 1] = 255;
+            data[i + 2] = 255;
+            data[i + 3] = alpha;
+        }
+        ctx.putImageData(image, 0, 0);
+    } else {
+        const out = ctx.createImageData(lw, lh);
+        displaceNoiseMaskPixels(image.data, out.data, lw, lh, time);
+        ctx.putImageData(out, 0, 0);
+    }
+    return scratch.lowMask;
+}
+
+/** 低分辨率形态学膨胀：把 source 向四周平移 radius 格后取并集，可再挖掉 subtract */
+function buildLowResDilation(
+    source: MaskCanvas,
+    target: MaskCanvas,
+    lw: number,
+    lh: number,
+    radiusCells: number,
+    subtract?: MaskCanvas,
+): void {
+    const ctx = getMaskContext(target);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.clearRect(0, 0, lw, lh);
+    ctx.drawImage(source as unknown as CanvasImageSource, 0, 0);
+    if (radiusCells > 0) {
+        const steps = 12;
+        for (let i = 0; i < steps; i++) {
+            const angle = (i / steps) * Math.PI * 2;
+            const dx = Math.cos(angle) * radiusCells;
+            const dy = Math.sin(angle) * radiusCells;
+            ctx.drawImage(source as unknown as CanvasImageSource, dx, dy);
+        }
+    }
+    if (subtract) {
+        ctx.globalCompositeOperation = "destination-out";
+        ctx.drawImage(subtract as unknown as CanvasImageSource, 0, 0);
+    }
+    ctx.globalCompositeOperation = "source-over";
+}
+
+/** 把遮罩按给定颜色和透明度上色，结果写入 target */
+function paintLowResMask(
+    mask: MaskCanvas,
+    target: MaskCanvas,
+    lw: number,
+    lh: number,
+    color: [number, number, number],
+    alpha: number,
+): void {
+    const ctx = getMaskContext(target);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.clearRect(0, 0, lw, lh);
+    ctx.drawImage(mask as unknown as CanvasImageSource, 0, 0);
+    ctx.globalCompositeOperation = "source-in";
+    ctx.fillStyle = `rgba(${Math.round(color[0])},${Math.round(color[1])},${Math.round(color[2])},${Math.max(0, Math.min(1, alpha))})`;
+    ctx.fillRect(0, 0, lw, lh);
+    ctx.globalCompositeOperation = "source-over";
+}
+
+export interface NoiseMaskStyleOptions {
+    /** 是否按官方 composeActive 做噪点位移，默认 true；false 时只保留低分辨率块状边缘 */
+    displace?: boolean;
+    /** 描边颜色，不传则不画描边 */
+    edgeColor?: [number, number, number];
+    /** 描边透明度，默认 0.8 */
+    edgeAlpha?: number;
+    /** 外发光颜色，不传则不画发光 */
+    glowColor?: [number, number, number];
+    /** 外发光透明度，默认 0.35 */
+    glowAlpha?: number;
+}
+
+/**
+ * 官方风格的噪域材质：低分辨率遮罩 + 噪点位移边缘 + 可选描边 / 外发光
+ *
+ * 整体在 1/4 逻辑分辨率上合成（对应官方 1/8 blockMask 与 1/4 effectRT），
+ * 再平滑放大回 `width×height`，因此逐像素循环只跑在 1/16 的面积上。
+ */
+export function renderOfficialNoiseMask(
+    source: MaskCanvas,
+    target: MaskCanvas,
+    width: number,
+    height: number,
+    tint: [number, number, number],
+    alpha: number,
+    time: number,
+    options: NoiseMaskStyleOptions = {},
+): MaskCanvas {
+    const scratch = getNoiseScratch(width, height);
+    const { lw, lh } = scratch;
+    const displace = options.displace ?? true;
+    const lowMask = drawLowResMask(source, scratch, displace ? time : null);
+
+    const styledCtx = getMaskContext(scratch.lowStyled);
+    styledCtx.setTransform(1, 0, 0, 1, 0, 0);
+    styledCtx.globalAlpha = 1;
+    styledCtx.globalCompositeOperation = "source-over";
+    styledCtx.clearRect(0, 0, lw, lh);
+    // 填充色
+    styledCtx.drawImage(lowMask as unknown as CanvasImageSource, 0, 0);
+    styledCtx.globalCompositeOperation = "source-in";
+    styledCtx.fillStyle = `rgba(${Math.round(tint[0])},${Math.round(tint[1])},${Math.round(tint[2])},${Math.max(0, Math.min(1, alpha))})`;
+    styledCtx.fillRect(0, 0, lw, lh);
+    styledCtx.globalCompositeOperation = "source-over";
+
+    const hasEdge = options.edgeColor !== undefined;
+    const glowAlpha = options.glowAlpha ?? 0.35;
+    const hasGlow = options.glowColor !== undefined && glowAlpha > 0;
+
+    if (hasEdge || hasGlow) {
+        // 膨胀一圈：dilated = 遮罩向外扩 1 格（含原遮罩）
+        buildLowResDilation(
+            lowMask, scratch.lowDilated, lw, lh, NOISE_EDGE_RADIUS_CELLS,
+        );
+        if (hasGlow) {
+            // 光晕 = 扩 3 格 - 已扩 1 格的区域，只留在描边外侧
+            buildLowResDilation(
+                lowMask, scratch.lowGlow, lw, lh, NOISE_GLOW_RADIUS_CELLS,
+                scratch.lowDilated,
+            );
+            paintLowResMask(
+                scratch.lowGlow, scratch.lowPaint, lw, lh,
+                options.glowColor!, glowAlpha,
+            );
+            styledCtx.drawImage(scratch.lowPaint as unknown as CanvasImageSource, 0, 0);
+        }
+        if (hasEdge) {
+            // 描边环 = 扩 1 格 - 原遮罩
+            const ringCtx = getMaskContext(scratch.lowRing);
+            ringCtx.setTransform(1, 0, 0, 1, 0, 0);
+            ringCtx.globalAlpha = 1;
+            ringCtx.globalCompositeOperation = "source-over";
+            ringCtx.clearRect(0, 0, lw, lh);
+            ringCtx.drawImage(scratch.lowDilated as unknown as CanvasImageSource, 0, 0);
+            ringCtx.globalCompositeOperation = "destination-out";
+            ringCtx.drawImage(lowMask as unknown as CanvasImageSource, 0, 0);
+            ringCtx.globalCompositeOperation = "source-over";
+            paintLowResMask(
+                scratch.lowRing, scratch.lowPaint, lw, lh,
+                options.edgeColor!, options.edgeAlpha ?? 0.8,
+            );
+            styledCtx.drawImage(scratch.lowPaint as unknown as CanvasImageSource, 0, 0);
+        }
+    }
+
+    const ctx = getMaskContext(target);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.clearRect(0, 0, width, height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(
+        scratch.lowStyled as unknown as CanvasImageSource,
+        0, 0, lw, lh,
+        0, 0, width, height,
+    );
+    return target;
+}
+
 /** 从 target 遮罩里挖掉 exclude 覆盖的部分（高状态覆盖低状态材质） */
 export function subtractNoiseMask(target: MaskCanvas | null, exclude: MaskCanvas | null): void {
     if (!target || !exclude) return;

@@ -90,8 +90,10 @@ const {
     NOISE_MASK_WIDTH,
     buildNoiseGroupMask,
     createNoiseMaskCanvas,
+    displaceNoiseMaskPixels,
     getMaskContext,
     maskHitAt,
+    renderOfficialNoiseMask,
     styleNoiseMask,
     subtractNoiseMask,
     traceSvgPath,
@@ -491,5 +493,119 @@ describe("buildNoiseGroupMask 合成分组", () => {
         );
         expect(ctx.ops.filter(op => op[0] === "lineTo")).toHaveLength(3);
         expect(ctx.ops.filter(op => op[0] === "closePath")).toHaveLength(1);
+    });
+});
+
+describe("官方风格噪点边缘", () => {
+    const LOW_W = Math.ceil(NOISE_MASK_WIDTH / 4);
+    const LOW_H = Math.ceil(50 / 4);
+    const solidRectPixels = (lw: number, lh: number) => {
+        const data = new Uint8ClampedArray(lw * lh * 4);
+        for (let y = Math.floor(lh * 0.25); y < Math.floor(lh * 0.75); y++) {
+            for (let x = Math.floor(lw * 0.25); x < Math.floor(lw * 0.75); x++) {
+                const i = (y * lw + x) * 4;
+                data[i] = 255;
+                data[i + 1] = 255;
+                data[i + 2] = 255;
+                data[i + 3] = 255;
+            }
+        }
+        return data;
+    };
+    const resetOps = () => {
+        for (const inst of FakeCanvas.instances) inst.ctx.ops.length = 0;
+    };
+    const allFillStyles = () => FakeCanvas.instances.flatMap(inst =>
+        inst.ctx.ops.filter(op => op[0] === "fillRect").map(op => op[5]),
+    );
+
+    it("噪点位移保持中心覆盖、打散边缘，且随时间变化", () => {
+        const lw = 80;
+        const lh = 40;
+        const source = solidRectPixels(lw, lh);
+        const out = new Uint8ClampedArray(lw * lh * 4);
+        displaceNoiseMaskPixels(source, out, lw, lh, 0);
+        // 中心仍然被覆盖
+        expect(out[(20 * lw + 40) * 4 + 3]).toBe(255);
+        // 输出 alpha 只有 0 / 255，RGB 恒为白
+        let changed = 0;
+        for (let i = 0; i < out.length; i += 4) {
+            expect(out[i]).toBe(255);
+            expect(out[i + 1]).toBe(255);
+            expect(out[i + 2]).toBe(255);
+            expect(out[i + 3] === 0 || out[i + 3] === 255).toBe(true);
+            if (out[i + 3] !== source[i + 3]) changed++;
+        }
+        // 边缘被噪声推开，不能和原矩形一模一样
+        expect(changed).toBeGreaterThan(0);
+
+        // 同一时间确定性一致
+        const again = new Uint8ClampedArray(lw * lh * 4);
+        displaceNoiseMaskPixels(source, again, lw, lh, 0);
+        expect(Array.from(again)).toEqual(Array.from(out));
+
+        // 时间推进后噪声场移动，形状随之变化
+        const later = new Uint8ClampedArray(lw * lh * 4);
+        displaceNoiseMaskPixels(source, later, lw, lh, 3.7);
+        expect(Array.from(later)).not.toEqual(Array.from(out));
+    });
+
+    it("渲染官方风格遮罩：低分辨率合成后放大，带填充 / 描边 / 发光", () => {
+        resetOps();
+        FakeCanvas.sharedPixelQueue = [solidRectPixels(LOW_W, LOW_H)];
+        const source = newCanvas(NOISE_MASK_WIDTH, 50);
+        const target = newCanvas(NOISE_MASK_WIDTH, 50);
+        const ctx = ctxOf(target);
+        resetOps();
+
+        const result = renderOfficialNoiseMask(
+            source, target, NOISE_MASK_WIDTH, 50,
+            [182, 60, 60], 0.667, 1.2,
+            {
+                edgeColor: [255, 84, 84],
+                edgeAlpha: 0.8,
+                glowColor: [255, 64, 64],
+                glowAlpha: 0.35,
+            },
+        );
+        expect(result).toBe(target);
+
+        // 目标画布最终是从低分辨率样式画布放大绘制
+        const draw = ctx.ops.find(op => op[0] === "drawImage")!;
+        expect(draw[1]).toBeInstanceOf(FakeCanvas);
+        expect(draw.slice(2)).toEqual([
+            0, 0, LOW_W, LOW_H,
+            0, 0, NOISE_MASK_WIDTH, 50,
+            "source-over",
+        ]);
+
+        // 填充 / 描边 / 发光都按给定 rgba 上过色
+        const fillStyles = allFillStyles();
+        expect(fillStyles).toContain("rgba(182,60,60,0.667)");
+        expect(fillStyles).toContain("rgba(255,84,84,0.8)");
+        expect(fillStyles).toContain("rgba(255,64,64,0.35)");
+    });
+
+    it("displace=false 只做低分辨率块状边缘，不套噪点位移", () => {
+        resetOps();
+        FakeCanvas.sharedPixelQueue = [solidRectPixels(LOW_W, LOW_H)];
+        const source = newCanvas(NOISE_MASK_WIDTH, 50);
+        const target = newCanvas(NOISE_MASK_WIDTH, 50);
+        const ctx = ctxOf(target);
+        resetOps();
+
+        renderOfficialNoiseMask(
+            source, target, NOISE_MASK_WIDTH, 50,
+            [26, 26, 34], 0.62, 1.2,
+            { displace: false },
+        );
+
+        // 没有描边 / 发光时只上填充色
+        const fillStyles = allFillStyles();
+        expect(fillStyles).toContain("rgba(26,26,34,0.62)");
+        expect(fillStyles.some(style => String(style).includes("255,84,84"))).toBe(false);
+        // 仍然放大到目标尺寸
+        const draw = ctx.ops.find(op => op[0] === "drawImage")!;
+        expect(draw.length).toBe(11);
     });
 });
