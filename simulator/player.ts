@@ -17,8 +17,18 @@ import {
     type TimeT,
     type EffectStartNode,
     Op,
-    VideoScale
+    VideoScale,
+    composeNoiseAreasAt,
 } from "kipphi";
+import {
+    NOISE_MASK_WIDTH,
+    buildNoiseGroupMask,
+    createNoiseMaskCanvas,
+    maskHitAt,
+    styleNoiseMask,
+    subtractNoiseMask,
+    type MaskCanvas,
+} from "./noiseArea";
 import { AudioProcessor } from "./audio";
 import { Tinter } from "./tinter";
 import { drawLine, innerProduct, rgb, rgba } from "./util";
@@ -468,6 +478,8 @@ export function playTick(player: Player): void {
 
     // 1. 触点能判的先判
     for (const touch of state.touches.values()) {
+        // active 噪域阻挡触点
+        if (player.isNoiseBlockedAt(touch.x, touch.y)) continue;
         // tap / hold 只在触点出现的第一帧有机会：按下那一下判不到，
         // 之后按着不放也不会再判（drag / flick 不受影响）
         const firstFrame = touch.frames === 0;
@@ -575,6 +587,7 @@ export function playTick(player: Player): void {
         // 任意触点落在判定带里就算按着：换手、断一帧都不算断
         let pressed = false;
         for (const touch of state.touches.values()) {
+            if (player.isNoiseBlockedAt(touch.x, touch.y)) continue;
             if (playNoteDistance(hold.target, touch) <= PLAY_BAND_HALF) {
                 pressed = true;
 
@@ -827,6 +840,9 @@ function playPointerDown(player: Player, event: PointerEvent): void {
     }
 
     if (state.paused) return;
+
+    // active 噪域阻挡触点（普通 / 反转覆盖同时用于显示与输入）
+    if (player.isNoiseBlockedAt(standard.x, standard.y)) return;
 
     state.touches.set(event.pointerId, {
         id: event.pointerId,
@@ -1186,6 +1202,8 @@ const GPU_Z_BASE = 0;
 const GPU_Z_BACKGROUND = 0;
 /** 背景视频 */
 const GPU_Z_VIDEO = 1;
+/** 噪域 disabled 底色：在判定线之前 */
+const GPU_Z_NOISE_DISABLED = 1.5;
 /** 判定线 z 区间的下界（含） */
 const GPU_Z_LINE_BASE = 2;
 /** 判定线 z 区间的上界（不含） */
@@ -1210,6 +1228,8 @@ const GPU_Z_UI_BAR = 13;
 const GPU_Z_UI_TITLE = 14;
 /** 15 等级名称与难度 */
 const GPU_Z_UI_LEVEL = 15;
+/** 噪域 ready / active：在谱面 HUD 之后、调试层之前 */
+const GPU_Z_NOISE_TOP = 16;
 /**
  * f64 能表示的最大有限值。
  *
@@ -1884,6 +1904,10 @@ export class Player extends EventTarget {
      * 它属于谱面的一部分，会被非 global 的特效处理到。
      */
     chartUIContext: PlayContext2D;
+    /** 噪域 disabled 底色层（仅 GPU；Canvas2D 直接按渲染顺序画到主上下文） */
+    private noiseDisabledContext: PlayContext2D | null = null;
+    /** 噪域 ready / active 层（仅 GPU） */
+    private noiseTopContext: PlayContext2D | null = null;
     /**
      * 覆盖层，**只放帧率和时间**。
      * GPU 模式下 z 高于所有谱面图层，因此永远不会被特效区间覆盖。
@@ -1901,6 +1925,14 @@ export class Player extends EventTarget {
     tinter: Tinter = new Tinter('line');
     chart: Chart;
     audio: HTMLAudioElement;
+    /**
+     * 把 `<audio>` 接进 Web Audio 用的上下文（没接上就是 null）。
+     *
+     * Android WebView 上裸 `<audio>` 起播时 `currentTime` 会先走几十毫秒、
+     * 卡住约 300ms 再继续，时间轴就表现为「闪一下 → 停一下 → 才正常流动」。
+     * 接到 AudioContext 后媒体时钟由音频线程驱动，`currentTime` 每帧连续更新。
+     */
+    private audioContext: AudioContext | null = null;
     audioProcessor: AudioProcessor;
     /**
      * 离线渲染用的时钟（秒，未加 offset）
@@ -2009,6 +2041,17 @@ export class Player extends EventTarget {
     showsLineID = false;
     showsRenderingBaseline = false;
     showsLineCurve = false;
+    /**
+     * 右下角显示每个**活跃背景视频**的真实帧率（默认关）。
+     *
+     * 统计的是「这一秒里实际画出了多少个不同时间戳的 VideoFrame」，不是
+     * `requestAnimationFrame` 的次数 —— 解码器复用同一帧时不会虚高。
+     *
+     * ```ts
+     * player.showsVideoStats = true;
+     * ```
+     */
+    showsVideoStats = false;
     curveFPS = 15;
     curveMinDuration = 4;
     /** In Seconds */
@@ -2103,6 +2146,18 @@ export class Player extends EventTarget {
     textureMapping: Map<string, ImageBitmap> = new Map();
     videoMapping: Map<string, VideoFrameSource> = new Map();
 
+    /** 本帧正在播的背景视频路径（`drawStats` 用） */
+    private activeVideos: string[] = [];
+    /**
+     * 每个背景视频最近 1 秒**实际画出**的帧时间戳。
+     *
+     * 只记时间戳，不持有 `VideoFrame` —— 否则会把解码器的输出纹理池占住。
+     */
+    private readonly videoFrameLog = new Map<
+        string,
+        { timestamp: number; at: number }[]
+    >();
+
     /* ---------------------------- 资源加载 ---------------------------- */
 
     /** 资源适配器，由 {@linkcode use} 设置 */
@@ -2121,6 +2176,19 @@ export class Player extends EventTarget {
     // 不使用无法寻路SVG滤镜的OffscreenCanvas
     // GPU 模式下第一项为 null（不需要中间画布），第二项是 LayerContext2D
     layers: [HTMLCanvasElement | null, PlayContext2D][] = new Array(GPU_Z_MAX);
+
+    /* ---------------------------- 噪域遮罩缓存 ---------------------------- */
+    private noiseDisabledMask: MaskCanvas | null = null;
+    private noiseReadyMask: MaskCanvas | null = null;
+    private noiseActiveMask: MaskCanvas | null = null;
+    private noiseDisabledStyledCanvas: MaskCanvas | null = null;
+    private noiseReadyStyledCanvas: MaskCanvas | null = null;
+    private noiseActiveStyledCanvas: MaskCanvas | null = null;
+    /** 本帧实际要画的样式遮罩（组为空时为 null） */
+    private noiseDisabledStyled: MaskCanvas | null = null;
+    private noiseReadyStyled: MaskCanvas | null = null;
+    private noiseActiveStyled: MaskCanvas | null = null;
+    private noiseMaskHeight = 0;
     
 
     public height: number;
@@ -2158,6 +2226,8 @@ export class Player extends EventTarget {
             this.chartUIContext = this.layers[CHART_UI_LAYER]![1];
             // 内置着色器只有浏览器/可玩构建里有（渲染构建的着色器由调用方注入）
             this.gpu.addShaders(BUILTIN_EFFECT_SHADERS);
+            this.noiseDisabledContext = this.gpu.createLayer(GPU_Z_NOISE_DISABLED);
+            this.noiseTopContext = this.gpu.createLayer(GPU_Z_NOISE_TOP);
         } else {
             this.context = canvas.getContext("2d");
             this.overlayContext = this.context;
@@ -2186,6 +2256,27 @@ export class Player extends EventTarget {
         this.audio.addEventListener("ended", () => {
             this.playing = false;
         })
+        this.attachAudioContext(audio);
+    }
+
+    /**
+     * 把 `<audio>` 接到 Web Audio（MediaElementAudioSourceNode）。
+     *
+     * 复用 AudioProcessor 的 AudioContext：同一个音频设备和时钟，也少建一个上下文。
+     * 已经接过的元素会抛 InvalidStateError，直接退回原来的直接播放。
+     */
+    private attachAudioContext(audio: HTMLAudioElement): void {
+        if (typeof AudioContext === "undefined") return;
+
+        try {
+            const context = this.audioProcessor?.audioContext ?? new AudioContext();
+            const source = context.createMediaElementSource(audio);
+
+            source.connect(context.destination);
+            this.audioContext = context;
+        } catch {
+            // 已经接过 / 环境不支持
+        }
     }
 
     /**
@@ -2270,6 +2361,8 @@ export class Player extends EventTarget {
     private clockReal = 0;
     /** 平滑之后的时间（秒，还没扣 chart.offset / 加 baseOffset） */
     private clockValue = Number.NaN;
+    /** 刚调过 play()，音频时钟还没真正开始走（起播有延迟） */
+    private clockPending = false;
 
     /**
      * 每帧开头调一次，把音频时钟插值成连续时间
@@ -2280,9 +2373,56 @@ export class Player extends EventTarget {
     private updateClock(): void {
         const audio = this.audio?.currentTime ?? 0;
         const now = performance.now();
+        const rate = this.audio?.playbackRate || 1;
 
-        if (!this.smoothTime || this.offlineTime !== null || !this.playing
-            || audio !== this.clockAudio) {
+        if (!this.smoothTime || this.offlineTime !== null || !this.playing) {
+            this.clockAudio = audio;
+            this.clockReal = now;
+            this.clockValue = audio;
+            this.clockPending = false;
+
+            return;
+        }
+
+        /*
+         * 起播时 audio.play() 到 currentTime 真正开始走之间有延迟。
+         *
+         * 这段时间如果照常外推，会把整段起播延迟当成「音频没更新」直接顶到
+         * 60ms 上限；等音频一动又弹回真实位置 —— 表现就是每次点播放，
+         * 编辑器时间轴先跳一下再弹回去。等音频时钟第一次变化后再开始平滑。
+         */
+        if (this.clockPending) {
+            if (audio === this.clockAudio) {
+                this.clockReal = now;
+                this.clockValue = audio;
+
+                return;
+            }
+
+            this.clockPending = false;
+        }
+
+        const elapsed = Math.max(0, (now - this.clockReal) / 1000) * rate;
+        // 最多领先音频时钟 60ms（按真实时间算，乘倍速换算成音频时间）
+        const predicted = Math.min(this.clockValue + elapsed, audio + 0.06 * rate);
+
+        if (audio === this.clockAudio) {
+            this.clockValue = predicted;
+            this.clockReal = now;
+
+            return;
+        }
+
+        /*
+         * 音频时钟更新了（手机常见 24Hz，每次新值可能带几毫秒的观测/量化误差）。
+         *
+         * 之前直接 `clockValue = audio` 吸附，结果每来一次新值就把时间轴拽一下，
+         * 播放时整条时间轴一直在小幅抖动。现在只消化一部分误差，让剩下几毫秒
+         * 在接下来几帧里平滑收敛；只有偏差很大（seek 等跳变）才直接对齐。
+         */
+        const error = audio - predicted;
+
+        if (Math.abs(error) > 0.15) {
             this.clockAudio = audio;
             this.clockReal = now;
             this.clockValue = audio;
@@ -2290,8 +2430,10 @@ export class Player extends EventTarget {
             return;
         }
 
-        // 插值最多领先 60ms：音频停更时别越飘越远
-        this.clockValue = audio + Math.min((now - this.clockReal) / 1000, 0.06);
+        // 播放中时钟只前进不后退，避免修正量把画面往回拽
+        this.clockValue = Math.max(this.clockValue, predicted + error * 0.25);
+        this.clockReal = now;
+        this.clockAudio = audio;
     }
 
     get time(): number {
@@ -2450,6 +2592,50 @@ export class Player extends EventTarget {
     }
 
     /**
+     * 记录一帧**实际画出来**的视频帧。
+     *
+     * 同一个 `timestamp` 连续出现说明解码器还没吐新帧、渲染复用了旧帧，
+     * 这时不计入帧率 —— 否则 rAF 60Hz 会把 30fps 的源显示成 60fps。
+     */
+    private trackVideoFrame(name: string, frame: { timestamp: number }): void {
+        const now = performance.now();
+        let log = this.videoFrameLog.get(name);
+
+        if (!log) {
+            log = [];
+            this.videoFrameLog.set(name, log);
+        }
+
+        const last = log[log.length - 1];
+
+        if (!last || last.timestamp !== frame.timestamp) {
+            log.push({ timestamp: frame.timestamp, at: now });
+        }
+
+        this.pruneVideoFrames(log, now);
+    }
+
+    /** 最近 1 秒画出的不同视频帧数 ≈ 该视频的真实帧率 */
+    private videoFps(name: string): number {
+        const log = this.videoFrameLog.get(name);
+
+        if (!log) return 0;
+
+        const now = performance.now();
+
+        this.pruneVideoFrames(log, now);
+
+        return log.length;
+    }
+
+    private pruneVideoFrames(
+        log: { timestamp: number; at: number }[],
+        now: number,
+    ): void {
+        while (log.length > 0 && now - log[0]!.at > 1000) log.shift();
+    }
+
+    /**
      * 等背景视频把 `time` 那一帧解出来
      *
      * 解码是异步的，而 {@linkcode render} 是同步的：不等的话那一帧只能拿到
@@ -2586,6 +2772,51 @@ export class Player extends EventTarget {
                 canvas.width / 2,
                 canvas.height - 8
             );
+        }
+
+        /*
+         * 右下角：每个活跃背景视频的真实帧率。
+         *
+         * 用 `activeVideos`（本帧 render 里填的）而不是 `videoMapping` ——
+         * 后者包含已加载但当前没在播的视频，显示出来只会误导。
+         */
+        if (this.showsVideoStats) {
+            const names = [...new Set(this.activeVideos)];
+
+            hud.setTransform(identity);
+            hud.translate(0, bottomShift);
+            hud.textAlign = "right";
+            hud.textBaseline = "bottom";
+
+            for (let i = 0; i < names.length; i++) {
+                const name = names[i]!;
+                // Windows 路径可能用反斜杠，统一按两种分隔符取文件名
+                const label = name.split(/[\\/]/).pop() ?? name;
+                const debug = (
+                    this.videoMapping.get(name) as
+                        | {
+                            debugState?: () => {
+                                early: number;
+                                late: number;
+                                same: number;
+                                dropped: number;
+                                sameReq: number;
+                                skipReq: number;
+                            };
+                        }
+                        | undefined
+                )?.debugState?.();
+                const counts = debug
+                    ? `  早${debug.early} 晚${debug.late} 同${debug.same} 丢${debug.dropped}`
+                        + ` 重${debug.sameReq} 跳${debug.skipReq}`
+                    : "";
+
+                hud.fillText(
+                    `${label}: ${this.videoFps(name)} fps${counts}`,
+                    canvas.width - 36,
+                    canvas.height - 8 - i * 20,
+                );
+            }
         }
         hud.restore();
     }
@@ -2804,6 +3035,114 @@ export class Player extends EventTarget {
         hud.restore();
     }
 
+    /** 噪域遮罩画布尺寸随画布比例变化，尺寸变了就重建 */
+    private ensureNoiseCanvases(maskHeight: number): void {
+        if (this.noiseMaskHeight === maskHeight && this.noiseDisabledMask) return;
+        this.noiseMaskHeight = maskHeight;
+        const create = () => createNoiseMaskCanvas(NOISE_MASK_WIDTH, maskHeight);
+        this.noiseDisabledMask = create();
+        this.noiseReadyMask = create();
+        this.noiseActiveMask = create();
+        this.noiseDisabledStyledCanvas = create();
+        this.noiseReadyStyledCanvas = create();
+        this.noiseActiveStyledCanvas = create();
+    }
+
+    /**
+     * 求值当前拍数的噪域并按状态合成分组遮罩
+     *
+     * disabled / ready / active 三组各自按「普通并集 XOR 反转覆盖」求值；
+     * 高状态覆盖会从低状态遮罩里挖掉，避免半透明材质叠在一起。
+     * 遮罩分辨率是 1350 × 逻辑高度，和标准坐标一一对应，命中测试也直接用它。
+     */
+    private prepareNoiseAreas(beats: number, seconds: number): void {
+        this.noiseDisabledStyled = null;
+        this.noiseReadyStyled = null;
+        this.noiseActiveStyled = null;
+        this.noiseActiveMask = null;
+
+        const areas = this.chart?.noiseAreas;
+        if (!areas || areas.length === 0) return;
+
+        const maskHeight = Math.max(1, Math.round(this.height));
+        this.ensureNoiseCanvases(maskHeight);
+        const mask = { width: NOISE_MASK_WIDTH, height: this.height };
+        const composition = composeNoiseAreasAt(areas, beats, this.chart.noiseAreaOptions ?? {});
+        const ignoreTriple = composition.options.ignoreTripleInversion === true;
+
+        const active = buildNoiseGroupMask(
+            composition.active.normal, composition.active.invert,
+            beats, mask, ignoreTriple, this.noiseActiveMask!,
+        );
+        const ready = buildNoiseGroupMask(
+            composition.ready.normal, composition.ready.invert,
+            beats, mask, ignoreTriple, this.noiseReadyMask!,
+        );
+        const disabled = buildNoiseGroupMask(
+            composition.disabled.normal, composition.disabled.invert,
+            beats, mask, ignoreTriple, this.noiseDisabledMask!,
+        );
+
+        if (active) {
+            subtractNoiseMask(ready, active);
+            subtractNoiseMask(disabled, active);
+        }
+        if (ready) subtractNoiseMask(disabled, ready);
+
+        if (disabled) {
+            this.noiseDisabledStyled = styleNoiseMask(
+                disabled, this.noiseDisabledStyledCanvas!,
+                NOISE_MASK_WIDTH, maskHeight, [26, 26, 34], 0.62, seconds,
+            );
+        }
+        if (ready) {
+            this.noiseReadyStyled = styleNoiseMask(
+                ready, this.noiseReadyStyledCanvas!,
+                NOISE_MASK_WIDTH, maskHeight, [255, 190, 60], 0.66, seconds,
+            );
+        }
+        if (active) {
+            this.noiseActiveStyled = styleNoiseMask(
+                active, this.noiseActiveStyledCanvas!,
+                NOISE_MASK_WIDTH, maskHeight, [255, 64, 84], 0.82, seconds,
+            );
+            this.noiseActiveMask = active;
+        }
+    }
+
+    /** 把样式遮罩按标准坐标铺到指定上下文（1350 × 逻辑高度） */
+    private drawNoiseStyled(context: PlayContext2D, styled: MaskCanvas | null): void {
+        if (!styled) return;
+        const height = this.height;
+        context.save();
+        context.setTransform(this.baseMatrix);
+        context.translate(STANDARD_WIDTH / 2, height / 2);
+        if (this.gpu) this.gpu.invalidateTexture(styled as unknown as TexImageSource);
+        (context as CanvasRenderingContext2D).drawImage(
+            styled as unknown as CanvasImageSource,
+            -STANDARD_WIDTH / 2, -height / 2, STANDARD_WIDTH, height,
+        );
+        context.restore();
+    }
+
+    private drawNoiseDisabled(context: PlayContext2D): void {
+        if (!this.noiseDisabledStyled) return;
+        const target = this.noiseDisabledContext ?? context;
+        this.drawNoiseStyled(target, this.noiseDisabledStyled);
+    }
+
+    private drawNoiseTop(context: PlayContext2D): void {
+        if (!this.noiseReadyStyled && !this.noiseActiveStyled) return;
+        const target = this.noiseTopContext ?? context;
+        this.drawNoiseStyled(target, this.noiseReadyStyled);
+        this.drawNoiseStyled(target, this.noiseActiveStyled);
+    }
+
+    /** 标准坐标（1350 宽）处是否被 active 噪域阻挡触点 */
+    isNoiseBlockedAt(standardX: number, standardY: number): boolean {
+        return maskHitAt(this.noiseActiveMask, standardX, standardY);
+    }
+
     /** 画一帧（同步）。背景视频要提前用 {@linkcode prepareVideo} 等解码 */
     render() {
         if (!ENABLE_PLAYER) {
@@ -2811,6 +3150,7 @@ export class Player extends EventTarget {
         }
 
         this.map = new Map();
+        this.activeVideos = [];
         const start = performance.now();
         this.renderedTextures = 0;
         // 先把音频时钟插值成连续时间，后面所有 this.time 都吃这个
@@ -2845,6 +3185,9 @@ export class Player extends EventTarget {
         const chart = this.chart;
         const renderingBeats = this.renderingBeats;
         const renderingTime = this.renderingTime;
+
+        // 噪域遮罩每帧重算一次：disabled 画在判定线前，ready / active 画在 HUD 后
+        this.prepareNoiseAreas(renderingBeats, renderingTime);
 
         const height = this.height;
         const hh = height / 2;
@@ -2909,10 +3252,16 @@ export class Player extends EventTarget {
             if (videoEle.duration > 0 && videoTime >= videoEle.duration) {
                 continue;
             }
+            /*
+             * 先进活跃列表再取帧：取不到帧时帧率应该显示 0，而不是整个视频
+             * 从右下角消失 —— 那会把「解码停了」看成「视频没在播」。
+             */
+            this.activeVideos.push(name);
             const fr = videoEle.getFrame(videoTime);
             if (!fr) {
                 continue;
             }
+            this.trackVideoFrame(name, fr);
             const videoScale = bgVideo.scale;
             // alpha/dim 是**视频局部时间**的序列
             const dim = bgVideo.evalDim(renderingBeats);
@@ -3092,6 +3441,9 @@ export class Player extends EventTarget {
         context.restore();
 
         
+        // 噪域 disabled 底色：压在视频之上、判定线之下
+        this.drawNoiseDisabled(context);
+
         // console.log("rendering")
         // 每帧重算一次判定线的 z：谱面可能刚被编辑过
         this.assignLineZ();
@@ -3237,6 +3589,8 @@ export class Player extends EventTarget {
             }
             chartUI.restore();
         }
+        // 噪域 ready / active：在谱面 UI 之后绘制
+        this.drawNoiseTop(context);
         // 真正的覆盖层：只放帧率和时间，z 高于所有谱面图层，永远不受特效影响
         if (this.showStats) this.drawStats(performance.now() - start);
 
@@ -4096,6 +4450,29 @@ export class Player extends EventTarget {
     }
 
     /**
+     * 重新加载 / 覆盖一个特效着色器
+     *
+     * 同名旧着色器的编译结果会被 `gpu.addShader` 释放，下一帧按新源码编译。
+     * 同时清掉「未注册」的警告记录，之前因缺失被跳过的特效会重新参与渲染。
+     */
+    reloadShader(shader: EffectShader) {
+        if (!shader?.name) return;
+        this.warnedShaders.delete(shader.name);
+        this.gpu?.addShader(shader);
+    }
+
+    /**
+     * 显式编译一次着色器做校验
+     *
+     * 成功返回 `null`，失败返回编译 / 链接错误文本；不会改动已注册的着色器，
+     * 也不会把失败结果留在编译缓存里。
+     */
+    async validateShader(shader: EffectShader): Promise<string | null> {
+        if (!this.gpu) return null;
+        return this.gpu.validateShader(shader);
+    }
+
+    /**
      * 把谱面的 Phira 特效应用到这个帧上。
      *
      * 每个特效的作用范围（Z 轴）：
@@ -4274,8 +4651,23 @@ export class Player extends EventTarget {
         this.lastBeats = this.beats
     }
     play() {
+        // 自动播放策略可能让 AudioContext 处于 suspended，点播放时顺手恢复
+        if (this.audioContext && this.audioContext.state !== "running") {
+            void this.audioContext.resume();
+        }
         this.audio.play()
         this.playing = true;
+        /*
+         * 重新锚定平滑时钟，并标记「等音频真正开始走」。
+         *
+         * 暂停期间 clockReal 停在旧时刻，直接恢复会让第一帧把整段停顿当成
+         * 音频未更新而外推满 60ms，时间轴先跳一下再弹回。
+         */
+        const audio = this.audio.currentTime ?? 0;
+        this.clockAudio = audio;
+        this.clockReal = performance.now();
+        this.clockValue = audio;
+        this.clockPending = true;
         this.update();
         this.dispatchEvent(new Event("play"));
     }
@@ -4425,8 +4817,9 @@ export class Player extends EventTarget {
         if (!adapter) return this.warnNoAdapter();
         const shader = await this.fetchResource("shader", path, adapter.shader?.(path));
         if (!shader) return;
-        // 注册名必须和谱面里的 effect.shader 完全一致，否则查不到
-        if (!shader.name) shader.name = path;
+        // 注册名必须和谱面里的 effect.shader 完全一致，否则查不到；
+        // 适配器可能返回去掉 `/` 前缀的路径，统一以请求的 path 为准
+        shader.name = path;
         if (gpu.kind === "webgpu" && !shader.wgsl) {
             this.warnResourceOnce(`wgsl:${path}`, `[Player] ${path} 只有 GLSL 版本，WebGPU 后端下会被跳过`);
             return;
