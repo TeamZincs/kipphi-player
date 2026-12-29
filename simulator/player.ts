@@ -25,9 +25,11 @@ import {
     buildNoiseGroupMask,
     createNoiseMaskCanvas,
     maskHitAt,
+    renderOfficialNoiseMask,
     styleNoiseMask,
     subtractNoiseMask,
     type MaskCanvas,
+    type NoiseAreaRenderStyle,
 } from "./noiseArea";
 import { AudioProcessor } from "./audio";
 import { Tinter } from "./tinter";
@@ -1805,6 +1807,14 @@ export interface PlayerOptions {
      * 录制端本来就是这么干的。
      */
     strictVideoSync?: boolean;
+    /**
+     * 噪域渲染风格，默认 `"noise"`
+     *
+     * - `"noise"`：按官方着色器的做法，用噪点位移把遮罩边缘打散成不规则锯齿，
+     *   并叠加描边与外发光
+     * - `"flat"`：旧的平整纯色矩形，保留作为兼容 / 低开销回退
+     */
+    noiseAreaStyle?: NoiseAreaRenderStyle;
 }
 
 /**
@@ -2078,6 +2088,13 @@ export class Player extends EventTarget {
     readonly strictVideoSync: boolean = false;
 
     /**
+     * 噪域渲染风格，见 {@linkcode PlayerOptions.noiseAreaStyle}
+     *
+     * 默认 `"noise"`（官方那种噪点锯齿边缘）；`"flat"` 回退到平整纯色矩形。
+     */
+    readonly noiseAreaStyle: NoiseAreaRenderStyle = "noise";
+
+    /**
      * 调试覆盖层画哪几块，默认**全开**（{@linkcode StatsOverlay.All}）
      *
      * `Player` 是 **editor-first** 的：面向的是谱师，随时看得见帧率、帧时间和时间码
@@ -2214,6 +2231,7 @@ export class Player extends EventTarget {
         this.gpu = options.gpu ?? null;
         // 严格等视频解码：见 PlayerOptions.strictVideoSync（默认关，开着拖条会迟钝）
         this.strictVideoSync = options.strictVideoSync ?? false;
+        this.noiseAreaStyle = options.noiseAreaStyle ?? "noise";
 
         if (this.gpu) {
             // 图层直接就是 GPU 图层，按 z 排序，不再需要中间画布
@@ -3089,22 +3107,55 @@ export class Player extends EventTarget {
         }
         if (ready) subtractNoiseMask(disabled, ready);
 
+        if (this.noiseAreaStyle === "flat") {
+            if (disabled) {
+                this.noiseDisabledStyled = styleNoiseMask(
+                    disabled, this.noiseDisabledStyledCanvas!,
+                    NOISE_MASK_WIDTH, maskHeight, [26, 26, 34], 0.62, seconds,
+                );
+            }
+            if (ready) {
+                this.noiseReadyStyled = styleNoiseMask(
+                    ready, this.noiseReadyStyledCanvas!,
+                    NOISE_MASK_WIDTH, maskHeight, [255, 190, 60], 0.66, seconds,
+                );
+            }
+            if (active) {
+                this.noiseActiveStyled = styleNoiseMask(
+                    active, this.noiseActiveStyledCanvas!,
+                    NOISE_MASK_WIDTH, maskHeight, [255, 64, 84], 0.82, seconds,
+                );
+                this.noiseActiveMask = active;
+            }
+            return;
+        }
+
+        // 官方风格：disabled / ready 只有低分辨率块状边缘，active 再叠噪点位移与描边发光
         if (disabled) {
-            this.noiseDisabledStyled = styleNoiseMask(
+            this.noiseDisabledStyled = renderOfficialNoiseMask(
                 disabled, this.noiseDisabledStyledCanvas!,
                 NOISE_MASK_WIDTH, maskHeight, [26, 26, 34], 0.62, seconds,
+                { displace: false },
             );
         }
         if (ready) {
-            this.noiseReadyStyled = styleNoiseMask(
+            this.noiseReadyStyled = renderOfficialNoiseMask(
                 ready, this.noiseReadyStyledCanvas!,
                 NOISE_MASK_WIDTH, maskHeight, [255, 190, 60], 0.66, seconds,
+                { displace: false },
             );
         }
         if (active) {
-            this.noiseActiveStyled = styleNoiseMask(
+            // 默认色板取自官方 NoiseField 皮肤：暗红填充 + 亮红描边 + 红色外发光
+            this.noiseActiveStyled = renderOfficialNoiseMask(
                 active, this.noiseActiveStyledCanvas!,
-                NOISE_MASK_WIDTH, maskHeight, [255, 64, 84], 0.82, seconds,
+                NOISE_MASK_WIDTH, maskHeight, [182, 60, 60], 0.667, seconds,
+                {
+                    edgeColor: [255, 84, 84],
+                    edgeAlpha: 0.8,
+                    glowColor: [255, 64, 64],
+                    glowAlpha: 0.35,
+                },
             );
             this.noiseActiveMask = active;
         }
