@@ -17,8 +17,18 @@ import {
     type TimeT,
     type EffectStartNode,
     Op,
-    VideoScale
+    VideoScale,
+    composeNoiseAreasAt,
 } from "kipphi";
+import {
+    NOISE_MASK_WIDTH,
+    buildNoiseGroupMask,
+    createNoiseMaskCanvas,
+    maskHitAt,
+    styleNoiseMask,
+    subtractNoiseMask,
+    type MaskCanvas,
+} from "./noiseArea";
 // #begin(default,simulator)
 import { AudioProcessor } from "./audio";
 // #end
@@ -471,6 +481,8 @@ export function playTick(player: Player): void {
 
     // 1. 触点能判的先判
     for (const touch of state.touches.values()) {
+        // active 噪域阻挡触点
+        if (player.isNoiseBlockedAt(touch.x, touch.y)) continue;
         // tap / hold 只在触点出现的第一帧有机会：按下那一下判不到，
         // 之后按着不放也不会再判（drag / flick 不受影响）
         const firstFrame = touch.frames === 0;
@@ -578,6 +590,7 @@ export function playTick(player: Player): void {
         // 任意触点落在判定带里就算按着：换手、断一帧都不算断
         let pressed = false;
         for (const touch of state.touches.values()) {
+            if (player.isNoiseBlockedAt(touch.x, touch.y)) continue;
             if (playNoteDistance(hold.target, touch) <= PLAY_BAND_HALF) {
                 pressed = true;
 
@@ -830,6 +843,9 @@ function playPointerDown(player: Player, event: PointerEvent): void {
     }
 
     if (state.paused) return;
+
+    // active 噪域阻挡触点（普通 / 反转覆盖同时用于显示与输入）
+    if (player.isNoiseBlockedAt(standard.x, standard.y)) return;
 
     state.touches.set(event.pointerId, {
         id: event.pointerId,
@@ -1213,6 +1229,8 @@ const GPU_Z_BASE = 0;
 const GPU_Z_BACKGROUND = 0;
 /** 背景视频 */
 const GPU_Z_VIDEO = 1;
+/** 噪域 disabled 底色：在判定线之前 */
+const GPU_Z_NOISE_DISABLED = 1.5;
 /** 判定线 z 区间的下界（含） */
 const GPU_Z_LINE_BASE = 2;
 /** 判定线 z 区间的上界（不含） */
@@ -1237,6 +1255,8 @@ const GPU_Z_UI_BAR = 13;
 const GPU_Z_UI_TITLE = 14;
 /** 15 等级名称与难度 */
 const GPU_Z_UI_LEVEL = 15;
+/** 噪域 ready / active：在谱面 HUD 之后、调试层之前 */
+const GPU_Z_NOISE_TOP = 16;
 /**
  * f64 能表示的最大有限值。
  *
@@ -1925,6 +1945,10 @@ export class Player extends EventTarget {
      * 它属于谱面的一部分，会被非 global 的特效处理到。
      */
     chartUIContext: PlayContext2D;
+    /** 噪域 disabled 底色层（仅 GPU；Canvas2D 直接按渲染顺序画到主上下文） */
+    private noiseDisabledContext: PlayContext2D | null = null;
+    /** 噪域 ready / active 层（仅 GPU） */
+    private noiseTopContext: PlayContext2D | null = null;
     /**
      * 覆盖层，**只放帧率和时间**。
      * GPU 模式下 z 高于所有谱面图层，因此永远不会被特效区间覆盖。
@@ -2209,6 +2233,19 @@ export class Player extends EventTarget {
     // 不使用无法寻路SVG滤镜的OffscreenCanvas
     // GPU 模式下第一项为 null（不需要中间画布），第二项是 LayerContext2D
     layers: [HTMLCanvasElement | null, PlayContext2D][] = new Array(GPU_Z_MAX);
+
+    /* ---------------------------- 噪域遮罩缓存 ---------------------------- */
+    private noiseDisabledMask: MaskCanvas | null = null;
+    private noiseReadyMask: MaskCanvas | null = null;
+    private noiseActiveMask: MaskCanvas | null = null;
+    private noiseDisabledStyledCanvas: MaskCanvas | null = null;
+    private noiseReadyStyledCanvas: MaskCanvas | null = null;
+    private noiseActiveStyledCanvas: MaskCanvas | null = null;
+    /** 本帧实际要画的样式遮罩（组为空时为 null） */
+    private noiseDisabledStyled: MaskCanvas | null = null;
+    private noiseReadyStyled: MaskCanvas | null = null;
+    private noiseActiveStyled: MaskCanvas | null = null;
+    private noiseMaskHeight = 0;
     
 
     public height: number;
@@ -2252,6 +2289,8 @@ export class Player extends EventTarget {
             // 内置着色器只有浏览器/可玩构建里有（渲染构建的着色器由调用方注入）
             this.gpu.addShaders(BUILTIN_EFFECT_SHADERS);
 // #end
+            this.noiseDisabledContext = this.gpu.createLayer(GPU_Z_NOISE_DISABLED);
+            this.noiseTopContext = this.gpu.createLayer(GPU_Z_NOISE_TOP);
         } else {
             this.context = canvas.getContext("2d");
             this.overlayContext = this.context;
@@ -3100,6 +3139,114 @@ export class Player extends EventTarget {
         hud.restore();
     }
 
+    /** 噪域遮罩画布尺寸随画布比例变化，尺寸变了就重建 */
+    private ensureNoiseCanvases(maskHeight: number): void {
+        if (this.noiseMaskHeight === maskHeight && this.noiseDisabledMask) return;
+        this.noiseMaskHeight = maskHeight;
+        const create = () => createNoiseMaskCanvas(NOISE_MASK_WIDTH, maskHeight);
+        this.noiseDisabledMask = create();
+        this.noiseReadyMask = create();
+        this.noiseActiveMask = create();
+        this.noiseDisabledStyledCanvas = create();
+        this.noiseReadyStyledCanvas = create();
+        this.noiseActiveStyledCanvas = create();
+    }
+
+    /**
+     * 求值当前拍数的噪域并按状态合成分组遮罩
+     *
+     * disabled / ready / active 三组各自按「普通并集 XOR 反转覆盖」求值；
+     * 高状态覆盖会从低状态遮罩里挖掉，避免半透明材质叠在一起。
+     * 遮罩分辨率是 1350 × 逻辑高度，和标准坐标一一对应，命中测试也直接用它。
+     */
+    private prepareNoiseAreas(beats: number, seconds: number): void {
+        this.noiseDisabledStyled = null;
+        this.noiseReadyStyled = null;
+        this.noiseActiveStyled = null;
+        this.noiseActiveMask = null;
+
+        const areas = this.chart?.noiseAreas;
+        if (!areas || areas.length === 0) return;
+
+        const maskHeight = Math.max(1, Math.round(this.height));
+        this.ensureNoiseCanvases(maskHeight);
+        const mask = { width: NOISE_MASK_WIDTH, height: this.height };
+        const composition = composeNoiseAreasAt(areas, beats, this.chart.noiseAreaOptions ?? {});
+        const ignoreTriple = composition.options.ignoreTripleInversion === true;
+
+        const active = buildNoiseGroupMask(
+            composition.active.normal, composition.active.invert,
+            beats, mask, ignoreTriple, this.noiseActiveMask!,
+        );
+        const ready = buildNoiseGroupMask(
+            composition.ready.normal, composition.ready.invert,
+            beats, mask, ignoreTriple, this.noiseReadyMask!,
+        );
+        const disabled = buildNoiseGroupMask(
+            composition.disabled.normal, composition.disabled.invert,
+            beats, mask, ignoreTriple, this.noiseDisabledMask!,
+        );
+
+        if (active) {
+            subtractNoiseMask(ready, active);
+            subtractNoiseMask(disabled, active);
+        }
+        if (ready) subtractNoiseMask(disabled, ready);
+
+        if (disabled) {
+            this.noiseDisabledStyled = styleNoiseMask(
+                disabled, this.noiseDisabledStyledCanvas!,
+                NOISE_MASK_WIDTH, maskHeight, [26, 26, 34], 0.62, seconds,
+            );
+        }
+        if (ready) {
+            this.noiseReadyStyled = styleNoiseMask(
+                ready, this.noiseReadyStyledCanvas!,
+                NOISE_MASK_WIDTH, maskHeight, [255, 190, 60], 0.66, seconds,
+            );
+        }
+        if (active) {
+            this.noiseActiveStyled = styleNoiseMask(
+                active, this.noiseActiveStyledCanvas!,
+                NOISE_MASK_WIDTH, maskHeight, [255, 64, 84], 0.82, seconds,
+            );
+            this.noiseActiveMask = active;
+        }
+    }
+
+    /** 把样式遮罩按标准坐标铺到指定上下文（1350 × 逻辑高度） */
+    private drawNoiseStyled(context: PlayContext2D, styled: MaskCanvas | null): void {
+        if (!styled) return;
+        const height = this.height;
+        context.save();
+        context.setTransform(this.baseMatrix);
+        context.translate(STANDARD_WIDTH / 2, height / 2);
+        if (this.gpu) this.gpu.invalidateTexture(styled as unknown as TexImageSource);
+        (context as CanvasRenderingContext2D).drawImage(
+            styled as unknown as CanvasImageSource,
+            -STANDARD_WIDTH / 2, -height / 2, STANDARD_WIDTH, height,
+        );
+        context.restore();
+    }
+
+    private drawNoiseDisabled(context: PlayContext2D): void {
+        if (!this.noiseDisabledStyled) return;
+        const target = this.noiseDisabledContext ?? context;
+        this.drawNoiseStyled(target, this.noiseDisabledStyled);
+    }
+
+    private drawNoiseTop(context: PlayContext2D): void {
+        if (!this.noiseReadyStyled && !this.noiseActiveStyled) return;
+        const target = this.noiseTopContext ?? context;
+        this.drawNoiseStyled(target, this.noiseReadyStyled);
+        this.drawNoiseStyled(target, this.noiseActiveStyled);
+    }
+
+    /** 标准坐标（1350 宽）处是否被 active 噪域阻挡触点 */
+    isNoiseBlockedAt(standardX: number, standardY: number): boolean {
+        return maskHitAt(this.noiseActiveMask, standardX, standardY);
+    }
+
     /** 画一帧（同步）。背景视频要提前用 {@linkcode prepareVideo} 等解码 */
     render() {
         if (!ENABLE_PLAYER) {
@@ -3144,6 +3291,9 @@ export class Player extends EventTarget {
         const chart = this.chart;
         const renderingBeats = this.renderingBeats;
         const renderingTime = this.renderingTime;
+
+        // 噪域遮罩每帧重算一次：disabled 画在判定线前，ready / active 画在 HUD 后
+        this.prepareNoiseAreas(renderingBeats, renderingTime);
 
         const height = this.height;
         const hh = height / 2;
@@ -3397,6 +3547,9 @@ export class Player extends EventTarget {
         context.restore();
 
         
+        // 噪域 disabled 底色：压在视频之上、判定线之下
+        this.drawNoiseDisabled(context);
+
         // console.log("rendering")
         // 每帧重算一次判定线的 z：谱面可能刚被编辑过
         this.assignLineZ();
@@ -3554,6 +3707,8 @@ export class Player extends EventTarget {
             }
             chartUI.restore();
         }
+        // 噪域 ready / active：在谱面 UI 之后绘制
+        this.drawNoiseTop(context);
         // 真正的覆盖层：只放帧率和时间，z 高于所有谱面图层，永远不受特效影响
 // #begin(default,simulator)
         if (this.showStats) this.drawStats(performance.now() - start);

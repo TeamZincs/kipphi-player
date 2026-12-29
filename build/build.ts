@@ -3,6 +3,7 @@ import { cpSync as cp } from "node:fs";
 
 buildFile("./image.ts")
 buildFile("./player.ts")
+buildFile("./noiseArea.ts")
 buildFile("./matrix.ts")
 buildFile("./util.ts")
 buildFile("./respack.ts")

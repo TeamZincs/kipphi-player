@@ -119,6 +119,7 @@ run('bun', ['run', 'build/build.ts']);
 const generatedFiles = [
     'render/image.ts',
     'render/player.ts',
+    'render/noiseArea.ts',
     'render/matrix.ts',
     'render/util.ts',
     'render/respack.ts',
