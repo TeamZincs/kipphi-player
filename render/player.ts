@@ -22,10 +22,12 @@ import {
     composeNoiseAreasAt,
 } from "kipphi";
 import {
+    NOISE_AREA_SHADER_NAME,
     NOISE_MASK_WIDTH,
     buildNoiseGroupMask,
     createNoiseMaskCanvas,
     maskHitAt,
+    packNoiseMaskTexture,
     renderOfficialNoiseMask,
     styleNoiseMask,
     subtractNoiseMask,
@@ -155,6 +157,12 @@ const GPU_Z_BASE = 0;
 const GPU_Z_BACKGROUND = 0;
 /** 背景视频 */
 const GPU_Z_VIDEO = 1;
+/**
+ * 背景视频层「之上」的起点（不含视频层本身）
+ *
+ * 噪域 GPU pass 拿到的场景纹理只包含 z 落在 [这个值, GPU_Z_MAX_VALUE) 的实例。
+ */
+const GPU_Z_ABOVE_VIDEO = GPU_Z_VIDEO + 1e-6;
 /** 噪域 disabled 底色：在判定线之前 */
 const GPU_Z_NOISE_DISABLED = 1.5;
 /** 判定线 z 区间的下界（含） */
@@ -276,10 +284,9 @@ export interface PlayerOptions {
      */
     strictVideoSync?: boolean;
     /**
-     * 噪域渲染风格，默认 `"noise"`
+     * Canvas 2D 噪域渲染风格，默认 `"noise"`（GPU 上下文改用 noiseShader.ts 的片元着色器，不受此项影响）
      *
-     * - `"noise"`：按官方着色器的做法，用噪点位移把遮罩边缘打散成不规则锯齿，
-     *   并叠加描边与外发光
+     * - `"noise"`：用噪点位移把遮罩边缘打散成不规则锯齿，并叠加描边与外发光
      * - `"flat"`：旧的平整纯色矩形，保留作为兼容 / 低开销回退
      */
     noiseAreaStyle?: NoiseAreaRenderStyle;
@@ -348,6 +355,17 @@ function easeOutCubic(t: number): number {
     const inv = 1 - Math.min(Math.max(t, 0), 1);
 
     return 1 - inv * inv * inv;
+}
+
+/** Canvas 2D 噪域配色：不活跃用浅红，ready 白色闪烁（不再是黄色） */
+const NOISE_DISABLED_COLOR: [number, number, number] = [255, 153, 153];
+const NOISE_DISABLED_ALPHA = 0.55;
+const NOISE_READY_COLOR: [number, number, number] = [255, 255, 255];
+/** ready 闪烁角速度（rad/s），与官方 ready 脉冲的 37.9 同量级 */
+const NOISE_READY_BLINK_SPEED = 37.9;
+
+function noiseReadyAlpha(seconds: number): number {
+    return 0.15 + 0.65 * (0.5 + 0.5 * Math.sin(seconds * NOISE_READY_BLINK_SPEED));
 }
 
 export class Player extends EventTarget {
@@ -447,7 +465,7 @@ export class Player extends EventTarget {
     /**
      * 噪域渲染风格，见 {@linkcode PlayerOptions.noiseAreaStyle}
      *
-     * 默认 `"noise"`（官方那种噪点锯齿边缘）；`"flat"` 回退到平整纯色矩形。
+     * Canvas 2D 默认 `"noise"`（噪点锯齿边缘）；`"flat"` 回退到平整纯色矩形。
      */
     readonly noiseAreaStyle: NoiseAreaRenderStyle = "noise";
 
@@ -555,6 +573,8 @@ export class Player extends EventTarget {
     private noiseDisabledMask: MaskCanvas | null = null;
     private noiseReadyMask: MaskCanvas | null = null;
     private noiseActiveMask: MaskCanvas | null = null;
+    /** active 组的逻辑遮罩画布（可复用；noiseActiveMask 为空表示当前没有 active） */
+    private noiseActiveMaskCanvas: MaskCanvas | null = null;
     private noiseDisabledStyledCanvas: MaskCanvas | null = null;
     private noiseReadyStyledCanvas: MaskCanvas | null = null;
     private noiseActiveStyledCanvas: MaskCanvas | null = null;
@@ -563,6 +583,10 @@ export class Player extends EventTarget {
     private noiseReadyStyled: MaskCanvas | null = null;
     private noiseActiveStyled: MaskCanvas | null = null;
     private noiseMaskHeight = 0;
+    /** GPU 路径：三个状态打包成一张 RGBA 遮罩纹理的源画布 */
+    private noiseMaskPackCanvas: MaskCanvas | null = null;
+    /** 本帧 GPU 噪域 pass 是否有遮罩可画 */
+    private noiseGpuMaskActive = false;
     
 
     public height: number;
@@ -1154,10 +1178,11 @@ export class Player extends EventTarget {
         const create = () => createNoiseMaskCanvas(NOISE_MASK_WIDTH, maskHeight);
         this.noiseDisabledMask = create();
         this.noiseReadyMask = create();
-        this.noiseActiveMask = create();
+        this.noiseActiveMaskCanvas = create();
         this.noiseDisabledStyledCanvas = create();
         this.noiseReadyStyledCanvas = create();
         this.noiseActiveStyledCanvas = create();
+        this.noiseMaskPackCanvas = this.gpu ? create() : null;
     }
 
     /**
@@ -1172,6 +1197,7 @@ export class Player extends EventTarget {
         this.noiseReadyStyled = null;
         this.noiseActiveStyled = null;
         this.noiseActiveMask = null;
+        this.noiseGpuMaskActive = false;
 
         const areas = this.chart?.noiseAreas;
         if (!areas || areas.length === 0) return;
@@ -1184,7 +1210,7 @@ export class Player extends EventTarget {
 
         const active = buildNoiseGroupMask(
             composition.active.normal, composition.active.invert,
-            beats, mask, ignoreTriple, this.noiseActiveMask!,
+            beats, mask, ignoreTriple, this.noiseActiveMaskCanvas!,
         );
         const ready = buildNoiseGroupMask(
             composition.ready.normal, composition.ready.invert,
@@ -1201,17 +1227,35 @@ export class Player extends EventTarget {
         }
         if (ready) subtractNoiseMask(disabled, ready);
 
+        // GPU 路径：CPU 只负责把三个状态遮罩打包成一张纹理，配色和边缘效果
+        // 全部交给 noiseShader.ts 里的片元着色器处理。
+        if (this.gpu && this.gpu.getShader(NOISE_AREA_SHADER_NAME)) {
+            this.noiseActiveMask = active;
+            if (active || ready || disabled) {
+                packNoiseMaskTexture(
+                    disabled, ready, active, this.noiseMaskPackCanvas!,
+                    NOISE_MASK_WIDTH, maskHeight,
+                    this.gpu.kind === "webgl1",
+                );
+                this.noiseGpuMaskActive = true;
+            }
+            return;
+        }
+
+        const readyAlpha = noiseReadyAlpha(seconds);
         if (this.noiseAreaStyle === "flat") {
             if (disabled) {
                 this.noiseDisabledStyled = styleNoiseMask(
                     disabled, this.noiseDisabledStyledCanvas!,
-                    NOISE_MASK_WIDTH, maskHeight, [26, 26, 34], 0.62, seconds,
+                    NOISE_MASK_WIDTH, maskHeight,
+                    NOISE_DISABLED_COLOR, NOISE_DISABLED_ALPHA, seconds,
                 );
             }
             if (ready) {
                 this.noiseReadyStyled = styleNoiseMask(
                     ready, this.noiseReadyStyledCanvas!,
-                    NOISE_MASK_WIDTH, maskHeight, [255, 190, 60], 0.66, seconds,
+                    NOISE_MASK_WIDTH, maskHeight,
+                    NOISE_READY_COLOR, readyAlpha, seconds,
                 );
             }
             if (active) {
@@ -1224,23 +1268,25 @@ export class Player extends EventTarget {
             return;
         }
 
-        // 官方风格：disabled / ready 只有低分辨率块状边缘，active 再叠噪点位移与描边发光
+        // 默认风格：disabled / ready 只有低分辨率块状边缘，active 再叠噪点位移与描边发光
         if (disabled) {
             this.noiseDisabledStyled = renderOfficialNoiseMask(
                 disabled, this.noiseDisabledStyledCanvas!,
-                NOISE_MASK_WIDTH, maskHeight, [26, 26, 34], 0.62, seconds,
+                NOISE_MASK_WIDTH, maskHeight,
+                NOISE_DISABLED_COLOR, NOISE_DISABLED_ALPHA, seconds,
                 { displace: false },
             );
         }
         if (ready) {
             this.noiseReadyStyled = renderOfficialNoiseMask(
                 ready, this.noiseReadyStyledCanvas!,
-                NOISE_MASK_WIDTH, maskHeight, [255, 190, 60], 0.66, seconds,
+                NOISE_MASK_WIDTH, maskHeight,
+                NOISE_READY_COLOR, readyAlpha, seconds,
                 { displace: false },
             );
         }
         if (active) {
-            // 默认色板取自官方 NoiseField 皮肤：暗红填充 + 亮红描边 + 红色外发光
+            // 暗红填充 + 亮红描边 + 红色外发光（程序化配色，不读取任何皮肤资源）
             this.noiseActiveStyled = renderOfficialNoiseMask(
                 active, this.noiseActiveStyledCanvas!,
                 NOISE_MASK_WIDTH, maskHeight, [182, 60, 60], 0.667, seconds,
