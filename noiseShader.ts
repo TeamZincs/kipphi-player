@@ -44,7 +44,9 @@ export const NOISE_AREA_SHADER: EffectShader = {
         precision highp float;
 
         float hash21(vec2 p) {
-            return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+            vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+            p3 += dot(p3, p3.yzx + 33.33);
+            return fract((p3.x + p3.y) * p3.z);
         }
         float hash31(vec3 p) {
             return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
@@ -110,6 +112,13 @@ export const NOISE_AREA_SHADER: EffectShader = {
             return (dir * a1 + perp * a2) * 0.1;
         }
 
+        // 在输出格子网格上判断某个格子是否落在扭曲后的 active 区域里
+        bool activeAtCell(vec2 cell, vec2 stepUV, float t) {
+            vec2 warped = cell + warpOffset(cell, t);
+            vec2 warpedCell = (floor(warped / stepUV) + 0.5) * stepUV;
+            return texture2D(maskTexture, warpedCell).b > 0.5;
+        }
+
         void main() {
             vec4 scene = texture2D(screenTexture, uv);
             vec2 logicalSize = vec2(screenSize.x / screenSize.y * 900.0, 900.0);
@@ -122,19 +131,17 @@ export const NOISE_AREA_SHADER: EffectShader = {
 
             // 低分辨率 + 离散性：扭曲偏移在 4px 格子中心求值，扭曲后的坐标
             // 再吸附回格子中心，输出在格内恒定，边缘保持像素块状。
-            vec2 warped = cellUV + warpOffset(cellUV, discreteTime);
-            vec2 warpedCell = (floor(warped / stepUV) + 0.5) * stepUV;
-            vec3 warpedMask = texture2D(maskTexture, warpedCell).rgb;
-            bool active = warpedMask.b > 0.5;
+            bool active = activeAtCell(cellUV, stepUV, discreteTime);
 
-            // 描边：扭曲后的 active 区域外扩 1 格（8 邻域），不透明覆盖后面的低级噪域
+            // 描边在输出格子空间外扩 1 格（8 邻域）：每个邻格都用它自己的
+            // 扭曲坐标判断，避免扭曲梯度大的地方跳格导致漏描边。
             bool edge = false;
             if (!active) {
                 for (int i = -1; i <= 1; i++) {
                     for (int j = -1; j <= 1; j++) {
                         if (i != 0 || j != 0) {
-                            vec2 neighbor = warpedCell + vec2(float(i), float(j)) * stepUV;
-                            if (texture2D(maskTexture, neighbor).b > 0.5) {
+                            vec2 neighborCell = cellUV + vec2(float(i), float(j)) * stepUV;
+                            if (activeAtCell(neighborCell, stepUV, discreteTime)) {
                                 edge = true;
                             }
                         }
@@ -177,7 +184,9 @@ export const NOISE_AREA_SHADER: EffectShader = {
     `,
     wgslPrelude: `
         fn hash21(p: vec2f) -> f32 {
-            return fract(sin(dot(p, vec2f(12.9898, 78.233))) * 43758.5453);
+            var p3 = fract(vec3f(p.x, p.y, p.x) * 0.1031);
+            p3 = p3 + vec3f(dot(p3, p3.yzx + vec3f(33.33)));
+            return fract((p3.x + p3.y) * p3.z);
         }
         fn hash31(p: vec3f) -> f32 {
             return fract(sin(dot(p, vec3f(12.9898, 78.233, 37.719))) * 43758.5453);
@@ -240,6 +249,11 @@ export const NOISE_AREA_SHADER: EffectShader = {
         fn sampleMask(tex: texture_2d<f32>, s: sampler, coord: vec2f) -> vec3f {
             return textureSampleLevel(tex, s, coord, 0.0).rgb;
         }
+        fn activeAtCell(tex: texture_2d<f32>, s: sampler, cell: vec2f, stepUV: vec2f, t: f32) -> bool {
+            let warped = cell + warpOffset(cell, t);
+            let warpedCell = (floor(warped / stepUV) + vec2f(0.5)) * stepUV;
+            return sampleMask(tex, s, warpedCell).b > 0.5;
+        }
 
     `,
     wgsl: `
@@ -252,18 +266,15 @@ export const NOISE_AREA_SHADER: EffectShader = {
         let discreteTime = floor(time * 30.0) / 30.0;
         let discreteTime2 = floor(time * 10.0) / 10.0;
 
-        let warped = cellUV + warpOffset(cellUV, discreteTime);
-        let warpedCell = (floor(warped / stepUV) + vec2f(0.5)) * stepUV;
-        let warpedMask = sampleMask(maskTexture, samp, warpedCell);
-        let active = warpedMask.b > 0.5;
+        let active = activeAtCell(maskTexture, samp, cellUV, stepUV, discreteTime);
 
         var edge = false;
         if (!active) {
             for (var i = -1; i <= 1; i = i + 1) {
                 for (var j = -1; j <= 1; j = j + 1) {
                     if (i != 0 || j != 0) {
-                        let neighbor = warpedCell + vec2f(f32(i), f32(j)) * stepUV;
-                        if (sampleMask(maskTexture, samp, neighbor).b > 0.5) {
+                        let neighborCell = cellUV + vec2f(f32(i), f32(j)) * stepUV;
+                        if (activeAtCell(maskTexture, samp, neighborCell, stepUV, discreteTime)) {
                             edge = true;
                         }
                     }
