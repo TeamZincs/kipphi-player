@@ -689,9 +689,13 @@ function buildEffectFragment(source: string, textures: readonly string[] = []): 
         }
     }
 
+    // 片元着色器默认 mediump；用户在源码里写了 highp 时，内置声明也要一起用 highp，
+    // 否则 uv / screenSize / time 会在进入用户代码前就被压成 mediump。
+    const wantsHighp = /precision\s+highp\s+float\s*;/.test(code);
+
     return [
         "#version 100",
-        "precision mediump float;",
+        wantsHighp ? "precision highp float;" : "precision mediump float;",
         ...declarations,
         code,
     ].join("\n");
