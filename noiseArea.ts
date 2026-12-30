@@ -26,6 +26,9 @@ const createMaskCanvas = (width: number, height: number): MaskCanvas =>
 
 export const NOISE_MASK_WIDTH = 1350;
 
+/** GPU 噪域着色器在 EffectShader 注册表里的名字 */
+export const NOISE_AREA_SHADER_NAME = "#noiseArea";
+
 export function createNoiseMaskCanvas(width: number, height: number): MaskCanvas {
     return createMaskCanvas(width, height);
 }
@@ -590,7 +593,7 @@ export type NoiseAreaRenderStyle = "noise" | "flat";
  */
 const NOISE_CELL_SIZE = 4;
 
-/** 官方 composeActive.glsl 里的位移参数 */
+/** 噪点位移参数（数值参考公开的 NoiseField 参数，不加载任何皮肤资源） */
 const NOISE_DISPLACE_SPEED = 2.59;
 const NOISE_DISPLACE_STRENGTH = 0.1;
 const NOISE_DISPLACE_MAP_ST: [number, number] = [2.13, 1.02];
@@ -946,6 +949,71 @@ export function renderOfficialNoiseMask(
         0, 0, lw, lh,
         0, 0, width, height,
     );
+    return target;
+}
+
+let packScratch: MaskCanvas | null = null;
+let packScratchWidth = 0;
+let packScratchHeight = 0;
+
+/**
+ * 把三个状态的逻辑遮罩打包成一张 GPU 用的 RGBA 遮罩纹理
+ *
+ * 通道约定：R = disabled，G = ready，B = active，A 恒为 1（黑底不透明，
+ * 这样预乘 alpha 上传后通道值仍是纯 0..1 覆盖度）。
+ *
+ * `flipY` 为 true 时把整张图垂直翻转：WebGL 里 canvas 上传的纹理 v=0 在
+ * 图像顶部，而离屏渲染目标（`screenTexture`）v=0 在底部；翻转后片元着色器
+ * 可以直接用与 `screenTexture` 相同的 `uv` 采样这张遮罩。
+ */
+export function packNoiseMaskTexture(
+    disabled: MaskCanvas | null,
+    ready: MaskCanvas | null,
+    active: MaskCanvas | null,
+    target: MaskCanvas,
+    width: number,
+    height: number,
+    flipY = false,
+): MaskCanvas {
+    if (!packScratch || packScratchWidth !== width || packScratchHeight !== height) {
+        packScratch = createMaskCanvas(width, height);
+        packScratchWidth = width;
+        packScratchHeight = height;
+    }
+    const ctx = getMaskContext(target);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = "rgb(0,0,0)";
+    ctx.fillRect(0, 0, width, height);
+
+    const drawChannel = (mask: MaskCanvas | null, color: string) => {
+        if (!mask) return;
+        const scratchCtx = getMaskContext(packScratch!);
+        scratchCtx.setTransform(1, 0, 0, 1, 0, 0);
+        scratchCtx.globalAlpha = 1;
+        scratchCtx.globalCompositeOperation = "source-over";
+        scratchCtx.clearRect(0, 0, width, height);
+        scratchCtx.drawImage(mask as unknown as CanvasImageSource, 0, 0, width, height);
+        scratchCtx.globalCompositeOperation = "source-in";
+        scratchCtx.fillStyle = color;
+        scratchCtx.fillRect(0, 0, width, height);
+        scratchCtx.globalCompositeOperation = "source-over";
+
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        if (flipY) ctx.setTransform(1, 0, 0, -1, 0, height);
+        ctx.drawImage(packScratch as unknown as CanvasImageSource, 0, 0, width, height);
+        ctx.restore();
+    };
+
+    drawChannel(disabled, "rgb(255,0,0)");
+    drawChannel(ready, "rgb(0,255,0)");
+    drawChannel(active, "rgb(0,0,255)");
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = "source-over";
     return target;
 }
 

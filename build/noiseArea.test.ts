@@ -93,6 +93,7 @@ const {
     displaceNoiseMaskPixels,
     getMaskContext,
     maskHitAt,
+    packNoiseMaskTexture,
     renderOfficialNoiseMask,
     styleNoiseMask,
     subtractNoiseMask,
@@ -607,5 +608,59 @@ describe("官方风格噪点边缘", () => {
         // 仍然放大到目标尺寸
         const draw = ctx.ops.find(op => op[0] === "drawImage")!;
         expect(draw.length).toBe(11);
+    });
+});
+
+describe("GPU 噪域遮罩打包", () => {
+    const channelFill = (ctx: FakeCtx) =>
+        ctx.ops.filter(op => op[0] === "fillRect" && op[7] === "source-in").map(op => op[5]);
+
+    it("R/G/B 分别写入 disabled / ready / active，黑底不透明", () => {
+        const disabled = newCanvas(20, 10);
+        const ready = newCanvas(20, 10);
+        const active = newCanvas(20, 10);
+        const target = newCanvas(20, 10);
+        const ctx = ctxOf(target);
+        for (const inst of FakeCanvas.instances) inst.ctx.ops.length = 0;
+
+        packNoiseMaskTexture(disabled, ready, active, target, 20, 10, false);
+
+        // 铺不透明黑底
+        const first = ctx.ops.find(op => op[0] === "fillRect")!;
+        expect(first[5]).toBe("rgb(0,0,0)");
+        expect(first[6]).toBe(1);
+        expect(first[7]).toBe("source-over");
+
+        // 三个通道按顺序用 source-in 上纯色，再 lighter 叠回目标
+        const allFills = FakeCanvas.instances.flatMap(inst => channelFill(inst.ctx));
+        expect(allFills).toEqual(["rgb(255,0,0)", "rgb(0,255,0)", "rgb(0,0,255)"]);
+        const lighterDraws = ctx.ops.filter(op =>
+            op[0] === "drawImage" && op[op.length - 1] === "lighter",
+        );
+        expect(lighterDraws).toHaveLength(3);
+        // 不翻转时不改变换
+        expect(ctx.ops.some(op => op[0] === "setTransform" && op[4] === -1)).toBe(false);
+    });
+
+    it("flipY=true 时把遮罩垂直翻转后叠入", () => {
+        const mask = newCanvas(20, 10);
+        const target = newCanvas(20, 10);
+        const ctx = ctxOf(target);
+        packNoiseMaskTexture(mask, null, null, target, 20, 10, true);
+        expect(ctx.ops).toContainEqual(["setTransform", 1, 0, 0, -1, 0, 10]);
+    });
+
+    it("空组跳过对应通道", () => {
+        const active = newCanvas(20, 10);
+        for (const inst of FakeCanvas.instances) inst.ctx.ops.length = 0;
+        const target2 = newCanvas(20, 10);
+        const ctx2 = ctxOf(target2);
+        for (const inst of FakeCanvas.instances) inst.ctx.ops.length = 0;
+        packNoiseMaskTexture(null, null, active, target2, 20, 10, false);
+        const fills = FakeCanvas.instances.flatMap(inst => channelFill(inst.ctx));
+        expect(fills).toEqual(["rgb(0,0,255)"]);
+        expect(ctx2.ops.filter(op => op[0] === "drawImage" && op[op.length - 1] === "lighter")).toHaveLength(1);
+        // 目标画布仍然铺了黑底
+        expect(ctx2.ops.some(op => op[0] === "fillRect" && op[5] === "rgb(0,0,0)")).toBe(true);
     });
 });

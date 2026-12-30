@@ -93,6 +93,12 @@ export type EffectUniforms = Record<string, EffectUniformValue>;
 export interface EffectRequest {
     shader: string;
     uniforms?: EffectUniforms;
+    /**
+     * 额外纹理输入，键名对应 {@linkcode EffectShader.textures} 里声明的名字
+     *
+     * 目前噪域 GPU pass 用它把打包好的遮罩纹理传给片元着色器。
+     */
+    textures?: Record<string, Texture>;
 }
 
 /** 注册到上下文里的着色器 */
@@ -112,6 +118,14 @@ export interface EffectShader {
     glsl?: string;
     /** WebGPU 用的片元主体（WGSL，返回值 vec4f），变量名与 GLSL 版一致 */
     wgsl?: string;
+    /**
+     * 额外纹理输入的名字列表
+     *
+     * GLSL 里写成 `uniform sampler2D <name>;`（没写的话会自动补声明），
+     * WGSL 里可以直接用 `<name>` 作为 `texture_2d<f32>` 全局变量；
+     * 实际纹理在 {@linkcode EffectRequest.textures} 里按同名传入。
+     */
+    textures?: string[];
     /**
      * WGSL 的模块级前导代码（辅助函数等）
      *
@@ -512,7 +526,16 @@ interface RenderBackend {
     /** 把 [first, first+count) 画进 target；target 为 null 表示画布 */
     drawInstances(texture: unknown, blend: number, first: number, count: number, target?: unknown): void;
     /** 跑一次全屏后处理：把 source 过一遍特效着色器，写进 target */
-    runEffect(compiled: unknown, source: unknown, target: unknown, uniforms: EffectUniforms, width: number, height: number, time: number): void;
+    runEffect(
+        compiled: unknown,
+        source: unknown,
+        target: unknown,
+        uniforms: EffectUniforms,
+        width: number,
+        height: number,
+        time: number,
+        textures?: Record<string, Texture>,
+    ): void;
     /** 把离屏纹理原样贴到 target（null = 画布，预乘 alpha 直接拷贝） */
     blit(source: unknown, target: unknown): void;
     /** 空帧也要清一次画布 */
@@ -637,6 +660,8 @@ interface WebGL1EffectProgram extends CompiledEffect {
     screenSize: WebGLUniformLocation | null;
     time: WebGLUniformLocation | null;
     userUniforms: Map<string, WebGLUniformLocation | null>;
+    /** 额外纹理输入（采样器名、uniform 位置、纹理单元 1..N） */
+    extraTextures: { name: string; location: WebGLUniformLocation | null; unit: number }[];
 }
 
 /**
@@ -648,7 +673,7 @@ interface WebGL1EffectProgram extends CompiledEffect {
  *  - 用户没声明的内置变量（uv / screenTexture / screenSize / time）补上，
  *    已经声明过的就不重复声明，免得撞车。
  */
-function buildEffectFragment(source: string): string {
+function buildEffectFragment(source: string, textures: readonly string[] = []): string {
     let code = source.replace(/^\uFEFF/, "").trim();
     code = code.replace(/^\s*#version[^\n]*\n?/, "");
 
@@ -658,6 +683,11 @@ function buildEffectFragment(source: string): string {
     if (!declared(/\buniform\b[^;]*\bscreenTexture\b\s*;/)) declarations.push("uniform sampler2D screenTexture;");
     if (!declared(/\buniform\b[^;]*\bscreenSize\b\s*;/)) declarations.push("uniform vec2 screenSize;");
     if (!declared(/\buniform\b[^;]*\btime\b\s*;/)) declarations.push("uniform float time;");
+    for (const name of textures) {
+        if (!declared(new RegExp(`\\buniform\\b[^;]*\\b${name}\\b\\s*;`))) {
+            declarations.push(`uniform sampler2D ${name};`);
+        }
+    }
 
     return [
         "#version 100",
@@ -1047,7 +1077,7 @@ class WebGL1Backend implements RenderBackend {
         if (!shader.glsl) return null;
         const gl = this.gl;
         const { layout, defaults } = resolveEffectLayout(shader);
-        const program = this.buildProgram(GL_EFFECT_VERTEX, buildEffectFragment(shader.glsl));
+        const program = this.buildProgram(GL_EFFECT_VERTEX, buildEffectFragment(shader.glsl, shader.textures));
         const compiled: WebGL1EffectProgram = {
             layout,
             defaults,
@@ -1057,11 +1087,19 @@ class WebGL1Backend implements RenderBackend {
             screenSize: gl.getUniformLocation(program, "screenSize"),
             time: gl.getUniformLocation(program, "time"),
             userUniforms: new Map(),
+            extraTextures: [],
         };
         this.useProgram(program);
         gl.uniform1i(compiled.screenTexture, 0);
         for (const name of Object.keys(layout)) {
             compiled.userUniforms.set(name, gl.getUniformLocation(program, name));
+        }
+        for (let i = 0; i < (shader.textures ?? []).length; i++) {
+            const name = shader.textures![i]!;
+            const location = gl.getUniformLocation(program, name);
+            const unit = i + 1;
+            if (location) gl.uniform1i(location, unit);
+            compiled.extraTextures.push({ name, location, unit });
         }
         return compiled;
     }
@@ -1069,7 +1107,7 @@ class WebGL1Backend implements RenderBackend {
     async validateEffect(shader: EffectShader): Promise<string | null> {
         if (!shader.glsl) return "当前渲染后端为 WebGL 1，需要 GLSL 片元着色器";
         try {
-            const program = this.buildProgram(GL_EFFECT_VERTEX, buildEffectFragment(shader.glsl));
+            const program = this.buildProgram(GL_EFFECT_VERTEX, buildEffectFragment(shader.glsl, shader.textures));
             this.gl.deleteProgram(program);
             return null;
         } catch (error) {
@@ -1083,7 +1121,16 @@ class WebGL1Backend implements RenderBackend {
         this.gl.deleteProgram(effect.program);
     }
 
-    runEffect(compiled: unknown, source: unknown, target: unknown, uniforms: EffectUniforms, width: number, height: number, time: number) {
+    runEffect(
+        compiled: unknown,
+        source: unknown,
+        target: unknown,
+        uniforms: EffectUniforms,
+        width: number,
+        height: number,
+        time: number,
+        textures?: Record<string, Texture>,
+    ) {
         const gl = this.gl;
         const effect = compiled as WebGL1EffectProgram;
         this.bindTarget((target as WebGL1RenderTarget | null | undefined) ?? null);
@@ -1098,6 +1145,14 @@ class WebGL1Backend implements RenderBackend {
         gl.uniform1i(effect.screenTexture, 0);
         gl.uniform2f(effect.screenSize, width, height);
         gl.uniform1f(effect.time, time);
+
+        for (const extra of effect.extraTextures) {
+            gl.activeTexture(gl.TEXTURE0 + extra.unit);
+            const handle = textures?.[extra.name]?.handle as WebGLTexture | undefined;
+            gl.bindTexture(gl.TEXTURE_2D, handle ?? this.white);
+        }
+        // 恢复活动纹理单元：后面实例化绘制默认往 TEXTURE0 绑纹理
+        gl.activeTexture(gl.TEXTURE0);
 
         for (const [name, components] of Object.entries(effect.layout)) {
             const location = effect.userUniforms.get(name);
@@ -1228,8 +1283,11 @@ function buildWGSLUniformLayout(user: { name: string; components: 1 | 2 | 3 | 4 
 }
 
 /** 把用户的 WGSL 片元主体包进完整模块，并注入 Phira 约定的内置变量 */
-function wrapWGSL(body: string, fields: string[], prelude = ""): string {
+function wrapWGSL(body: string, fields: string[], prelude = "", textures: readonly string[] = []): string {
     const aliases = fields.slice(2).map(field => `    let ${field.split(":")[0]!.trim()} = u.${field.split(":")[0]!.trim()};`).join("\n");
+    const extraBindings = textures
+        .map((name, index) => `@group(0) @binding(${3 + index}) var ${name}: texture_2d<f32>;`)
+        .join("\n");
     return `
 ${prelude}
 struct EffectUniforms {
@@ -1239,6 +1297,7 @@ struct EffectUniforms {
 @group(0) @binding(0) var<uniform> u: EffectUniforms;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var tex: texture_2d<f32>;
+${extraBindings}
 
 struct VSOut {
     @builtin(position) position: vec4f,
@@ -1378,14 +1437,16 @@ class WebGPUBackend implements RenderBackend {
             usage: 0x10 | 0x4 | 0x2,   // TEXTURE_BINDING | COPY_DST | RENDER_ATTACHMENT
         });
         dev.queue.writeTexture({ texture: whiteTexture }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1, 1]);
+        const whiteView = whiteTexture.createView();
         backend.white = {
             texture: whiteTexture,
+            view: whiteView,
             group: dev.createBindGroup({
                 layout: bindGroupLayout,
                 entries: [
                     { binding: 0, resource: { buffer: uniformBuffer } },
                     { binding: 1, resource: sampler },
-                    { binding: 2, resource: whiteTexture.createView() },
+                    { binding: 2, resource: whiteView },
                 ],
             }),
         };
@@ -1407,15 +1468,16 @@ class WebGPUBackend implements RenderBackend {
             { texture, premultipliedAlpha: true },
             [Math.max(1, width), Math.max(1, height)],
         );
+        const view = texture.createView();
         const group = device.createBindGroup({
             layout: this.bindGroupLayout,
             entries: [
                 { binding: 0, resource: { buffer: this.uniformBuffer } },
                 { binding: 1, resource: this.sampler },
-                { binding: 2, resource: texture.createView() },
+                { binding: 2, resource: view },
             ],
         });
-        const handle = { texture, group };
+        const handle = { texture, view, group };
         this.textures.add(handle);
         return handle;
     }
@@ -1546,7 +1608,7 @@ class WebGPUBackend implements RenderBackend {
         const names = Object.keys(layout);
         const { fields, offsets, size } = buildWGSLUniformLayout(names.map(name => ({ name, components: layout[name]! })));
 
-        const module = this.device.createShaderModule({ code: wrapWGSL(shader.wgsl, fields, shader.wgslPrelude) });
+        const module = this.device.createShaderModule({ code: wrapWGSL(shader.wgsl, fields, shader.wgslPrelude, shader.textures) });
         const pipeline = this.device.createRenderPipeline({
             layout: "auto",
             vertex: { module, entryPoint: "vs" },
@@ -1566,6 +1628,7 @@ class WebGPUBackend implements RenderBackend {
             pipeline,
             bindGroupLayout: pipeline.getBindGroupLayout(0),
             buffer: this.device.createBuffer({ size, usage: 0x40 | 0x8 }),   // UNIFORM | COPY_DST
+            textures: [...(shader.textures ?? [])],
         };
         this.effectPrograms.set(shader, compiled);
         return compiled;
@@ -1577,7 +1640,7 @@ class WebGPUBackend implements RenderBackend {
             const { layout } = resolveEffectLayout(shader);
             const names = Object.keys(layout);
             const { fields } = buildWGSLUniformLayout(names.map(name => ({ name, components: layout[name]! })));
-            const module = this.device.createShaderModule({ code: wrapWGSL(shader.wgsl, fields, shader.wgslPrelude) });
+            const module = this.device.createShaderModule({ code: wrapWGSL(shader.wgsl, fields, shader.wgslPrelude, shader.textures) });
             if (typeof module.getCompilationInfo === "function") {
                 const info = await module.getCompilationInfo();
                 const errors = (info.messages ?? []).filter((message: any) => message.type === "error");
@@ -1609,7 +1672,16 @@ class WebGPUBackend implements RenderBackend {
         effect.buffer.destroy();
     }
 
-    runEffect(compiled: unknown, source: unknown, target: unknown, uniforms: EffectUniforms, width: number, height: number, time: number) {
+    runEffect(
+        compiled: unknown,
+        source: unknown,
+        target: unknown,
+        uniforms: EffectUniforms,
+        width: number,
+        height: number,
+        time: number,
+        textures?: Record<string, Texture>,
+    ) {
         const effect = compiled as {
             layout: Record<string, 1 | 2 | 4>;
             defaults: EffectUniforms;
@@ -1618,6 +1690,7 @@ class WebGPUBackend implements RenderBackend {
             pipeline: any;
             bindGroupLayout: any;
             buffer: any;
+            textures: string[];
         };
         const sourceHandle = source as { view: any };
 
@@ -1638,13 +1711,20 @@ class WebGPUBackend implements RenderBackend {
         this.bindTarget(target ?? null);
         const pass = this.active!.pass;
         pass.setPipeline(effect.pipeline);
+        const entries: any[] = [
+            { binding: 0, resource: { buffer: effect.buffer } },
+            { binding: 1, resource: this.sampler },
+            { binding: 2, resource: sourceHandle.view },
+        ];
+        for (let i = 0; i < (effect.textures?.length ?? 0); i++) {
+            const name = effect.textures[i]!;
+            const handle = textures?.[name]?.handle as { view?: any; texture?: any } | undefined;
+            const view = handle?.view ?? handle?.texture?.createView() ?? this.white.view;
+            entries.push({ binding: 3 + i, resource: view });
+        }
         pass.setBindGroup(0, this.device.createBindGroup({
             layout: effect.bindGroupLayout,
-            entries: [
-                { binding: 0, resource: { buffer: effect.buffer } },
-                { binding: 1, resource: this.sampler },
-                { binding: 2, resource: sourceHandle.view },
-            ],
+            entries,
         }));
         pass.draw(3);
     }
@@ -3045,7 +3125,7 @@ export class AnyGPUContext2D {
                 // 中间结果整屏覆盖，先清掉残留
                 this.backend.clearRenderTarget(to);
             }
-            this.backend.runEffect(effect, from, to, request.uniforms ?? {}, width, height, this.time);
+            this.backend.runEffect(effect, from, to, request.uniforms ?? {}, width, height, this.time, request.textures);
             this.effectPasses++;
             from = to;
         }
